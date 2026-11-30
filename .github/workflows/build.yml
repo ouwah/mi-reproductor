@@ -1,0 +1,740 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Crear proyecto, aplicar codigo y compilar
+        shell: bash
+        run: |
+          set -e
+          mkdir -p src
+          cd src
+
+          mkdir -p ci lib/models lib/services lib/providers lib/screens lib/widgets lib/theme
+          cat > lib/main.dart <<'EOF_FILE_0'
+          import 'package:flutter/material.dart';
+          import 'package:just_audio_background/just_audio_background.dart';
+          import 'package:provider/provider.dart';
+
+          import 'providers/library_provider.dart';
+          import 'providers/player_provider.dart';
+          import 'screens/library_screen.dart';
+          import 'theme/app_theme.dart';
+
+          Future<void> main() async {
+            WidgetsFlutterBinding.ensureInitialized();
+
+            // Permite controles en la notificación y pantalla de bloqueo,
+            // y que la música siga sonando en segundo plano.
+            await JustAudioBackground.init(
+              androidNotificationChannelId: 'com.example.mi_reproductor.channel.audio',
+              androidNotificationChannelName: 'Reproducción de música',
+              androidNotificationOngoing: true,
+            );
+
+            runApp(
+              MultiProvider(
+                providers: [
+                  ChangeNotifierProvider(create: (_) => LibraryProvider()..load()),
+                  ChangeNotifierProvider(create: (_) => PlayerProvider()),
+                ],
+                child: const MyApp(),
+              ),
+            );
+          }
+
+          class MyApp extends StatelessWidget {
+            const MyApp({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                title: 'Mi Reproductor',
+                debugShowCheckedModeBanner: false,
+                theme: AppTheme.dark,
+                home: const LibraryScreen(),
+              );
+            }
+          }
+          EOF_FILE_0
+          cat > lib/models/track.dart <<'EOF_FILE_1'
+          import 'package:on_audio_query/on_audio_query.dart';
+
+          /// Modelo propio de canción. Así tu UI no depende de la librería
+          /// que escanea la música: si cambias de librería, solo tocas fromSongModel.
+          class Track {
+            final int id;
+            final String title;
+            final String artist;
+            final String album;
+            final String uri; // content://media/... (lo que reproduce just_audio)
+            final Duration duration;
+
+            const Track({
+              required this.id,
+              required this.title,
+              required this.artist,
+              required this.album,
+              required this.uri,
+              required this.duration,
+            });
+
+            factory Track.fromSongModel(SongModel s) => Track(
+                  id: s.id,
+                  title: s.title,
+                  artist: (s.artist == null || s.artist == '<unknown>')
+                      ? 'Artista desconocido'
+                      : s.artist!,
+                  album: s.album ?? 'Álbum desconocido',
+                  uri: s.uri ?? '',
+                  duration: Duration(milliseconds: s.duration ?? 0),
+                );
+          }
+          EOF_FILE_1
+          cat > lib/providers/library_provider.dart <<'EOF_FILE_2'
+          import 'package:flutter/foundation.dart';
+
+          import '../models/track.dart';
+          import '../services/library_service.dart';
+
+          enum LibraryStatus { loading, ready, permissionDenied, error }
+
+          class LibraryProvider extends ChangeNotifier {
+            final LibraryService _service = LibraryService();
+
+            LibraryStatus status = LibraryStatus.loading;
+            List<Track> tracks = [];
+
+            Future<void> load() async {
+              status = LibraryStatus.loading;
+              notifyListeners();
+              try {
+                final ok = await _service.requestPermission();
+                if (!ok) {
+                  status = LibraryStatus.permissionDenied;
+                } else {
+                  tracks = await _service.fetchTracks();
+                  status = LibraryStatus.ready;
+                }
+              } catch (e) {
+                debugPrint('Error cargando librería: $e');
+                status = LibraryStatus.error;
+              }
+              notifyListeners();
+            }
+          }
+          EOF_FILE_2
+          cat > lib/providers/player_provider.dart <<'EOF_FILE_3'
+          import 'package:flutter/foundation.dart';
+          import 'package:just_audio/just_audio.dart';
+          import 'package:just_audio_background/just_audio_background.dart';
+
+          import '../models/track.dart';
+
+          /// Controla la reproducción. La UI solo llama a estos métodos
+          /// y escucha los streams de [player] para saber qué pasa.
+          class PlayerProvider extends ChangeNotifier {
+            final AudioPlayer player = AudioPlayer();
+
+            List<Track> _queue = [];
+            int _currentIndex = 0;
+
+            PlayerProvider() {
+              // Se dispara cada vez que cambia la canción (siguiente, anterior, automática).
+              player.currentIndexStream.listen((i) {
+                if (i != null && i != _currentIndex) {
+                  _currentIndex = i;
+                  notifyListeners();
+                }
+              });
+            }
+
+            // ---------- Estado ----------
+            List<Track> get queue => _queue;
+            bool get hasTrack => _queue.isNotEmpty;
+            Track? get currentTrack => hasTrack ? _queue[_currentIndex] : null;
+            bool get shuffleEnabled => player.shuffleModeEnabled;
+            LoopMode get loopMode => player.loopMode;
+
+            // ---------- Acciones ----------
+            /// Reproduce una lista completa empezando por [startIndex].
+            Future<void> playQueue(List<Track> tracks, int startIndex) async {
+              _queue = tracks;
+              _currentIndex = startIndex;
+              notifyListeners();
+              try {
+                await player.setAudioSources(
+                  tracks.map(_toSource).toList(),
+                  initialIndex: startIndex,
+                  initialPosition: Duration.zero,
+                );
+                await player.play();
+              } catch (e) {
+                debugPrint('Error al reproducir: $e');
+              }
+            }
+
+            Future<void> togglePlay() => player.playing ? player.pause() : player.play();
+            Future<void> next() => player.seekToNext();
+            Future<void> previous() => player.seekToPrevious();
+            Future<void> seek(Duration position) => player.seek(position);
+
+            Future<void> toggleShuffle() async {
+              final enable = !player.shuffleModeEnabled;
+              await player.setShuffleModeEnabled(enable);
+              if (enable) await player.shuffle();
+              notifyListeners();
+            }
+
+            Future<void> cycleLoopMode() async {
+              final next = switch (player.loopMode) {
+                LoopMode.off => LoopMode.all,
+                LoopMode.all => LoopMode.one,
+                LoopMode.one => LoopMode.off,
+              };
+              await player.setLoopMode(next);
+              notifyListeners();
+            }
+
+            AudioSource _toSource(Track t) => AudioSource.uri(
+                  Uri.parse(t.uri),
+                  // El "tag" alimenta la notificación y la pantalla de bloqueo.
+                  tag: MediaItem(
+                    id: t.id.toString(),
+                    title: t.title,
+                    artist: t.artist,
+                    album: t.album,
+                    duration: t.duration,
+                  ),
+                );
+
+            @override
+            void dispose() {
+              player.dispose();
+              super.dispose();
+            }
+          }
+          EOF_FILE_3
+          cat > lib/screens/library_screen.dart <<'EOF_FILE_4'
+          import 'package:flutter/material.dart';
+          import 'package:provider/provider.dart';
+
+          import '../providers/library_provider.dart';
+          import '../providers/player_provider.dart';
+          import '../widgets/mini_player.dart';
+          import '../widgets/song_tile.dart';
+
+          /// Pantalla principal: lista de canciones locales.
+          /// TODO(DISEÑO): AppBar, pestañas (canciones/álbumes/artistas), buscador, etc.
+          class LibraryScreen extends StatelessWidget {
+            const LibraryScreen({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              final library = context.watch<LibraryProvider>();
+              final player = context.watch<PlayerProvider>();
+
+              return Scaffold(
+                appBar: AppBar(title: const Text('Mi música')),
+                body: _buildBody(context, library, player),
+                bottomNavigationBar: const MiniPlayer(),
+              );
+            }
+
+            Widget _buildBody(
+                BuildContext context, LibraryProvider library, PlayerProvider player) {
+              switch (library.status) {
+                case LibraryStatus.loading:
+                  return const Center(child: CircularProgressIndicator());
+
+                case LibraryStatus.permissionDenied:
+                  return Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Text('Necesitamos permiso para leer tu música.'),
+                        const SizedBox(height: 12),
+                        ElevatedButton(
+                          onPressed: library.load,
+                          child: const Text('Dar permiso'),
+                        ),
+                      ],
+                    ),
+                  );
+
+                case LibraryStatus.error:
+                  return Center(
+                    child: ElevatedButton(
+                      onPressed: library.load,
+                      child: const Text('Reintentar'),
+                    ),
+                  );
+
+                case LibraryStatus.ready:
+                  if (library.tracks.isEmpty) {
+                    return const Center(
+                        child: Text('No se encontró música en el dispositivo.'));
+                  }
+                  return ListView.builder(
+                    itemCount: library.tracks.length,
+                    itemBuilder: (_, i) {
+                      final track = library.tracks[i];
+                      return SongTile(
+                        track: track,
+                        isPlaying: player.currentTrack?.id == track.id,
+                        onTap: () => player.playQueue(library.tracks, i),
+                      );
+                    },
+                  );
+              }
+            }
+          }
+          EOF_FILE_4
+          cat > lib/screens/now_playing_screen.dart <<'EOF_FILE_5'
+          import 'package:flutter/material.dart';
+          import 'package:just_audio/just_audio.dart';
+          import 'package:provider/provider.dart';
+
+          import '../providers/player_provider.dart';
+          import '../widgets/artwork.dart';
+
+          /// Pantalla de reproducción completa.
+          /// TODO(DISEÑO): aquí es donde más vas a trabajar (layout, carátula, botones).
+          class NowPlayingScreen extends StatelessWidget {
+            const NowPlayingScreen({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              final p = context.watch<PlayerProvider>();
+              final track = p.currentTrack;
+              if (track == null) return const Scaffold();
+
+              return Scaffold(
+                appBar: AppBar(title: const Text('Reproduciendo')),
+                body: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    children: [
+                      const Spacer(),
+                      Artwork(trackId: track.id, size: 300, borderRadius: 16),
+                      const Spacer(),
+                      Text(track.title,
+                          textAlign: TextAlign.center,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.titleLarge),
+                      const SizedBox(height: 4),
+                      Text(track.artist),
+                      const SizedBox(height: 24),
+                      _ProgressBar(player: p.player),
+                      const SizedBox(height: 16),
+                      _Controls(provider: p),
+                      const Spacer(),
+                    ],
+                  ),
+                ),
+              );
+            }
+          }
+
+          class _ProgressBar extends StatelessWidget {
+            final AudioPlayer player;
+            const _ProgressBar({required this.player});
+
+            @override
+            Widget build(BuildContext context) {
+              return StreamBuilder<Duration?>(
+                stream: player.durationStream,
+                builder: (_, durSnap) {
+                  final total = durSnap.data ?? Duration.zero;
+                  return StreamBuilder<Duration>(
+                    stream: player.positionStream,
+                    builder: (_, posSnap) {
+                      final pos = posSnap.data ?? Duration.zero;
+                      final max = total.inMilliseconds.toDouble();
+                      final safeMax = max > 0 ? max : 1.0;
+                      final value = pos.inMilliseconds.toDouble().clamp(0.0, safeMax);
+                      return Column(
+                        children: [
+                          Slider(
+                            min: 0,
+                            max: safeMax,
+                            value: value,
+                            onChanged: (v) =>
+                                player.seek(Duration(milliseconds: v.toInt())),
+                          ),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [Text(_fmt(pos)), Text(_fmt(total))],
+                          ),
+                        ],
+                      );
+                    },
+                  );
+                },
+              );
+            }
+
+            String _fmt(Duration d) =>
+                '${d.inMinutes}:${(d.inSeconds % 60).toString().padLeft(2, '0')}';
+          }
+
+          class _Controls extends StatelessWidget {
+            final PlayerProvider provider;
+            const _Controls({required this.provider});
+
+            @override
+            Widget build(BuildContext context) {
+              final primary = Theme.of(context).colorScheme.primary;
+              return Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  IconButton(
+                    icon: Icon(Icons.shuffle,
+                        color: provider.shuffleEnabled ? primary : null),
+                    onPressed: provider.toggleShuffle,
+                  ),
+                  IconButton(
+                    iconSize: 40,
+                    icon: const Icon(Icons.skip_previous),
+                    onPressed: provider.previous,
+                  ),
+                  StreamBuilder<PlayerState>(
+                    stream: provider.player.playerStateStream,
+                    builder: (_, snap) {
+                      final playing = snap.data?.playing ?? false;
+                      return IconButton(
+                        iconSize: 64,
+                        icon: Icon(playing ? Icons.pause_circle : Icons.play_circle),
+                        onPressed: provider.togglePlay,
+                      );
+                    },
+                  ),
+                  IconButton(
+                    iconSize: 40,
+                    icon: const Icon(Icons.skip_next),
+                    onPressed: provider.next,
+                  ),
+                  IconButton(
+                    icon: Icon(
+                      provider.loopMode == LoopMode.one ? Icons.repeat_one : Icons.repeat,
+                      color: provider.loopMode == LoopMode.off ? null : primary,
+                    ),
+                    onPressed: provider.cycleLoopMode,
+                  ),
+                ],
+              );
+            }
+          }
+          EOF_FILE_5
+          cat > lib/services/library_service.dart <<'EOF_FILE_6'
+          import 'package:on_audio_query/on_audio_query.dart';
+          import 'package:permission_handler/permission_handler.dart';
+
+          import '../models/track.dart';
+
+          /// Se encarga de pedir permisos y leer las canciones del dispositivo.
+          class LibraryService {
+            final OnAudioQuery _query = OnAudioQuery();
+
+            Future<bool> requestPermission() async {
+              // Android 13+ usa READ_MEDIA_AUDIO; versiones anteriores usan storage.
+              final audio = await Permission.audio.request();
+              if (audio.isGranted) return true;
+              final storage = await Permission.storage.request();
+              return storage.isGranted;
+            }
+
+            Future<List<Track>> fetchTracks() async {
+              final songs = await _query.querySongs(
+                sortType: SongSortType.TITLE,
+                orderType: OrderType.ASC_OR_SMALLER,
+                uriType: UriType.EXTERNAL,
+                ignoreCase: true,
+              );
+
+              return songs
+                  .where((s) => (s.isMusic ?? true) && (s.uri != null))
+                  .map(Track.fromSongModel)
+                  .toList();
+            }
+          }
+          EOF_FILE_6
+          cat > lib/theme/app_theme.dart <<'EOF_FILE_7'
+          import 'package:flutter/material.dart';
+
+          /// TODO(DISEÑO): Aquí defines colores, tipografías y formas globales.
+          /// Todo lo demás de la app lee de este tema (Theme.of(context)),
+          /// así que cambiar esto cambia toda la app.
+          class AppTheme {
+            // --- Colores base (cámbialos a tu gusto) ---
+            static const Color background = Color(0xFF121212);
+            static const Color surface = Color(0xFF1E1E1E);
+            static const Color primary = Color(0xFF8E7CFF);
+            static const Color onPrimary = Colors.white;
+            static const Color textPrimary = Colors.white;
+            static const Color textSecondary = Color(0xFFB3B3B3);
+
+            // --- Formas ---
+            static const double radiusSmall = 8;
+            static const double radiusMedium = 16;
+            static const double radiusLarge = 28;
+
+            static ThemeData get dark => ThemeData(
+                  useMaterial3: true,
+                  brightness: Brightness.dark,
+                  scaffoldBackgroundColor: background,
+                  colorScheme: const ColorScheme.dark(
+                    primary: primary,
+                    onPrimary: onPrimary,
+                    surface: surface,
+                  ),
+                  // fontFamily: 'TuFuente',
+                  textTheme: const TextTheme(
+                    titleMedium: TextStyle(color: textPrimary, fontWeight: FontWeight.w600),
+                    bodyMedium: TextStyle(color: textSecondary),
+                  ),
+                  sliderTheme: const SliderThemeData(
+                    trackHeight: 4,
+                    // thumbShape, trackShape, etc.
+                  ),
+                );
+          }
+          EOF_FILE_7
+          cat > lib/widgets/artwork.dart <<'EOF_FILE_8'
+          import 'package:flutter/material.dart';
+          import 'package:on_audio_query/on_audio_query.dart';
+
+          /// Carátula del álbum. Controla tamaño y borde desde aquí.
+          class Artwork extends StatelessWidget {
+            final int trackId;
+            final double size;
+            final double borderRadius;
+
+            const Artwork({
+              super.key,
+              required this.trackId,
+              this.size = 56,
+              this.borderRadius = 8,
+            });
+
+            @override
+            Widget build(BuildContext context) {
+              return QueryArtworkWidget(
+                id: trackId,
+                type: ArtworkType.AUDIO,
+                artworkWidth: size,
+                artworkHeight: size,
+                artworkFit: BoxFit.cover,
+                artworkBorder: BorderRadius.circular(borderRadius),
+                keepOldArtwork: true,
+                nullArtworkWidget: Container(
+                  width: size,
+                  height: size,
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).colorScheme.surface,
+                    borderRadius: BorderRadius.circular(borderRadius),
+                  ),
+                  child: const Icon(Icons.music_note),
+                ),
+              );
+            }
+          }
+          EOF_FILE_8
+          cat > lib/widgets/mini_player.dart <<'EOF_FILE_9'
+          import 'package:flutter/material.dart';
+          import 'package:just_audio/just_audio.dart';
+          import 'package:provider/provider.dart';
+
+          import '../providers/player_provider.dart';
+          import '../screens/now_playing_screen.dart';
+          import 'artwork.dart';
+
+          /// Barra inferior con la canción actual. Toca para abrir el reproductor completo.
+          /// TODO(DISEÑO): altura, colores, bordes, barra de progreso, etc.
+          class MiniPlayer extends StatelessWidget {
+            const MiniPlayer({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              final p = context.watch<PlayerProvider>();
+              final track = p.currentTrack;
+              if (track == null) return const SizedBox.shrink();
+
+              return GestureDetector(
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const NowPlayingScreen()),
+                ),
+                child: Container(
+                  height: 68,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  color: Theme.of(context).colorScheme.surface,
+                  child: Row(
+                    children: [
+                      Artwork(trackId: track.id, size: 48),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(track.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.titleMedium),
+                            Text(track.artist,
+                                maxLines: 1, overflow: TextOverflow.ellipsis),
+                          ],
+                        ),
+                      ),
+                      StreamBuilder<PlayerState>(
+                        stream: p.player.playerStateStream,
+                        builder: (_, snap) {
+                          final playing = snap.data?.playing ?? false;
+                          return IconButton(
+                            icon: Icon(playing ? Icons.pause : Icons.play_arrow),
+                            onPressed: p.togglePlay,
+                          );
+                        },
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.skip_next),
+                        onPressed: p.next,
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+          }
+          EOF_FILE_9
+          cat > lib/widgets/song_tile.dart <<'EOF_FILE_10'
+          import 'package:flutter/material.dart';
+
+          import '../models/track.dart';
+          import 'artwork.dart';
+
+          /// Fila de una canción en la lista.
+          /// TODO(DISEÑO): padding, bordes, orden de los elementos, etc.
+          class SongTile extends StatelessWidget {
+            final Track track;
+            final bool isPlaying;
+            final VoidCallback onTap;
+
+            const SongTile({
+              super.key,
+              required this.track,
+              required this.onTap,
+              this.isPlaying = false,
+            });
+
+            @override
+            Widget build(BuildContext context) {
+              final theme = Theme.of(context);
+              return ListTile(
+                onTap: onTap,
+                leading: Artwork(trackId: track.id),
+                title: Text(
+                  track.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    color: isPlaying ? theme.colorScheme.primary : null,
+                  ),
+                ),
+                subtitle: Text(
+                  track.artist,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: Text(_format(track.duration)),
+              );
+            }
+
+            String _format(Duration d) {
+              final m = d.inMinutes;
+              final s = (d.inSeconds % 60).toString().padLeft(2, '0');
+              return '$m:$s';
+            }
+          }
+          EOF_FILE_10
+          cat > ci/patch.py <<'EOF_PATCH'
+          import re, glob
+          root = 'app'
+
+          # --- AndroidManifest ---
+          mf = root + '/android/app/src/main/AndroidManifest.xml'
+          s = open(mf, encoding='utf-8').read()
+          if 'xmlns:tools' not in s:
+              s = s.replace('<manifest ', '<manifest xmlns:tools="http://schemas.android.com/tools" ', 1)
+          perms = """    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+          """
+          services = """        <service android:name="com.ryanheise.audioservice.AudioService"
+                      android:foregroundServiceType="mediaPlayback"
+                      android:exported="true" tools:ignore="Instantiatable">
+                      <intent-filter>
+                          <action android:name="android.media.browse.MediaBrowserService"/>
+                      </intent-filter>
+                  </service>
+                  <receiver android:name="com.ryanheise.audioservice.MediaButtonReceiver"
+                      android:exported="true" tools:ignore="Instantiatable">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MEDIA_BUTTON"/>
+                      </intent-filter>
+                  </receiver>
+          """
+          s = s.replace('<application', perms + '    <application', 1)
+          s = s.replace('</application>', services + '    </application>', 1)
+          open(mf, 'w', encoding='utf-8').write(s)
+
+          # --- MainActivity ---
+          for f in glob.glob(root + '/android/app/src/main/kotlin/**/MainActivity.kt', recursive=True):
+              open(f, 'w', encoding='utf-8').write(
+                  "package com.example.mi_reproductor\n\n"
+                  "import com.ryanheise.audioservice.AudioServiceActivity\n\n"
+                  "class MainActivity : AudioServiceActivity()\n")
+
+          # --- minSdk 23 ---
+          for f, new in ((root + '/android/app/build.gradle.kts', 'minSdk = 23'),
+                         (root + '/android/app/build.gradle', 'minSdkVersion 23')):
+              try:
+                  t = open(f, encoding='utf-8').read()
+              except FileNotFoundError:
+                  continue
+              t = re.sub(r'minSdk(?:Version)?\s*=?\s*flutter\.minSdkVersion', new, t)
+              open(f, 'w', encoding='utf-8').write(t)
+          print('patch ok')
+          EOF_PATCH
+          cd ..
+          flutter create --org com.example --project-name mi_reproductor --platforms android app
+          rm -rf app/lib
+          cp -r src/lib app/lib
+          cd app
+          flutter pub add just_audio just_audio_background on_audio_query permission_handler provider
+          cd ..
+          python3 src/ci/patch.py
+          cd app
+          flutter build apk --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mi-reproductor-apk
+          path: app/build/app/outputs/flutter-apk/app-release.apk
