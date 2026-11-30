@@ -738,6 +738,15 @@ jobs:
               txt = re.sub(r'(android\s*\{)', lambda x: x.group(1) + '\n    namespace "' + m.group(1) + '"', txt, count=1)
               open(g, 'w', encoding='utf-8').write(txt)
               print('namespace agregado a', g)
+
+          # --- Arreglo: Java y Kotlin deben usar la misma version (17) ---
+          for g in glob.glob(cache + '/*/android/build.gradle'):
+              txt = open(g, encoding='utf-8').read()
+              new = re.sub(r'JavaVersion\.VERSION_(?:1_8|1_7|11)', 'JavaVersion.VERSION_17', txt)
+              new = re.sub(r'jvmTarget\s*=\s*[\'"](?:1\.8|1_8|8|11)[\'"]', "jvmTarget = '17'", new)
+              if new != txt:
+                  open(g, 'w', encoding='utf-8').write(new)
+                  print('java 17 aplicado a', g)
           print('patch ok')
           EOF_PATCH
           cd ..
