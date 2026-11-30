@@ -872,6 +872,7 @@ jobs:
               except FileNotFoundError:
                   continue
               t = re.sub(r'minSdk(?:Version)?\s*=?\s*flutter\.minSdkVersion', new, t)
+              t = re.sub(r'compileSdk(?:Version)?(\s*=\s*|\s+)flutter\.compileSdkVersion', lambda m: ('compileSdk = 37' if '=' in m.group(1) else 'compileSdk 37'), t)
               open(f, 'w', encoding='utf-8').write(t)
 
           # --- Arreglo: plugins viejos sin "namespace" (error de Gradle) ---
