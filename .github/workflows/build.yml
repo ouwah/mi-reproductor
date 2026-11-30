@@ -24,8 +24,122 @@ jobs:
           mkdir -p src
           cd src
 
-          mkdir -p ci lib/models lib/services lib/providers lib/screens lib/widgets lib/theme
-          cat > lib/main.dart <<'EOF_FILE_0'
+          mkdir -p ci android_setup lib/models lib/services lib/providers lib/screens lib/widgets lib/theme
+          cat > android_setup/MainActivity.kt <<'EOF_FILE_0'
+          package com.example.mi_reproductor
+
+          import android.content.ContentUris
+          import android.media.MediaMetadataRetriever
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.MediaStore
+          import com.ryanheise.audioservice.AudioServiceActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import java.util.concurrent.Executors
+
+          // Extiende AudioServiceActivity (necesario para la reproduccion en segundo plano)
+          // y ademas expone dos funciones a Flutter: leer canciones y leer caratulas.
+          class MainActivity : AudioServiceActivity() {
+
+              private val channelName = "mi_reproductor/media"
+              private val executor = Executors.newFixedThreadPool(2)
+              private val mainHandler = Handler(Looper.getMainLooper())
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+                      .setMethodCallHandler { call, result ->
+                          when (call.method) {
+                              "querySongs" -> runAsync(result) { querySongs() }
+                              "queryArtwork" -> {
+                                  val id = call.argument<Number>("id")?.toLong()
+                                  if (id == null) {
+                                      result.error("ARG", "Falta el id", null)
+                                  } else {
+                                      runAsync(result) { queryArtwork(id) }
+                                  }
+                              }
+                              else -> result.notImplemented()
+                          }
+                      }
+              }
+
+              private fun runAsync(result: MethodChannel.Result, work: () -> Any?) {
+                  executor.execute {
+                      try {
+                          val data = work()
+                          mainHandler.post { result.success(data) }
+                      } catch (e: Exception) {
+                          mainHandler.post { result.error("ERROR", e.message, null) }
+                      }
+                  }
+              }
+
+              private fun audioCollection() =
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+                  } else {
+                      MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                  }
+
+              private fun querySongs(): List<Map<String, Any?>> {
+                  val collection = audioCollection()
+                  val projection = arrayOf(
+                      MediaStore.Audio.Media._ID,
+                      MediaStore.Audio.Media.TITLE,
+                      MediaStore.Audio.Media.ARTIST,
+                      MediaStore.Audio.Media.ALBUM,
+                      MediaStore.Audio.Media.DURATION
+                  )
+                  val selection = MediaStore.Audio.Media.IS_MUSIC + " != 0"
+                  val sortOrder = MediaStore.Audio.Media.TITLE + " COLLATE NOCASE ASC"
+
+                  val songs = ArrayList<Map<String, Any?>>()
+                  contentResolver.query(collection, projection, selection, null, sortOrder)?.use { c ->
+                      val idCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                      val titleCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                      val artistCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+                      val albumCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+                      val durCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+
+                      while (c.moveToNext()) {
+                          val id = c.getLong(idCol)
+                          val uri = ContentUris.withAppendedId(collection, id)
+                          val song = HashMap<String, Any?>()
+                          song["id"] = id
+                          song["title"] = c.getString(titleCol)
+                          song["artist"] = c.getString(artistCol)
+                          song["album"] = c.getString(albumCol)
+                          song["duration"] = c.getLong(durCol)
+                          song["uri"] = uri.toString()
+                          songs.add(song)
+                      }
+                  }
+                  return songs
+              }
+
+              private fun queryArtwork(id: Long): ByteArray? {
+                  val uri = ContentUris.withAppendedId(audioCollection(), id)
+                  val retriever = MediaMetadataRetriever()
+                  return try {
+                      retriever.setDataSource(this, uri)
+                      retriever.embeddedPicture
+                  } catch (e: Exception) {
+                      null
+                  } finally {
+                      try {
+                          retriever.release()
+                      } catch (e: Exception) {
+                          // ignorar
+                      }
+                  }
+              }
+          }
+          EOF_FILE_0
+          cat > lib/main.dart <<'EOF_FILE_1'
           import 'package:flutter/material.dart';
           import 'package:just_audio_background/just_audio_background.dart';
           import 'package:provider/provider.dart';
@@ -70,12 +184,9 @@ jobs:
               );
             }
           }
-          EOF_FILE_0
-          cat > lib/models/track.dart <<'EOF_FILE_1'
-          import 'package:on_audio_query/on_audio_query.dart';
-
-          /// Modelo propio de canción. Así tu UI no depende de la librería
-          /// que escanea la música: si cambias de librería, solo tocas fromSongModel.
+          EOF_FILE_1
+          cat > lib/models/track.dart <<'EOF_FILE_2'
+          /// Modelo propio de cancion.
           class Track {
             final int id;
             final String title;
@@ -93,19 +204,26 @@ jobs:
               required this.duration,
             });
 
-            factory Track.fromSongModel(SongModel s) => Track(
-                  id: s.id,
-                  title: s.title,
-                  artist: (s.artist == null || s.artist == '<unknown>')
-                      ? 'Artista desconocido'
-                      : s.artist!,
-                  album: s.album ?? 'Álbum desconocido',
-                  uri: s.uri ?? '',
-                  duration: Duration(milliseconds: s.duration ?? 0),
-                );
+            /// Crea un Track desde los datos que manda Kotlin (MainActivity.kt).
+            factory Track.fromMap(Map<String, dynamic> m) {
+              String clean(dynamic v, String fallback) {
+                final s = (v as String?)?.trim();
+                if (s == null || s.isEmpty || s == '<unknown>') return fallback;
+                return s;
+              }
+
+              return Track(
+                id: (m['id'] as num).toInt(),
+                title: clean(m['title'], 'Sin titulo'),
+                artist: clean(m['artist'], 'Artista desconocido'),
+                album: clean(m['album'], 'Album desconocido'),
+                uri: (m['uri'] as String?) ?? '',
+                duration: Duration(milliseconds: ((m['duration'] as num?) ?? 0).toInt()),
+              );
+            }
           }
-          EOF_FILE_1
-          cat > lib/providers/library_provider.dart <<'EOF_FILE_2'
+          EOF_FILE_2
+          cat > lib/providers/library_provider.dart <<'EOF_FILE_3'
           import 'package:flutter/foundation.dart';
 
           import '../models/track.dart';
@@ -137,8 +255,8 @@ jobs:
               notifyListeners();
             }
           }
-          EOF_FILE_2
-          cat > lib/providers/player_provider.dart <<'EOF_FILE_3'
+          EOF_FILE_3
+          cat > lib/providers/player_provider.dart <<'EOF_FILE_4'
           import 'package:flutter/foundation.dart';
           import 'package:just_audio/just_audio.dart';
           import 'package:just_audio_background/just_audio_background.dart';
@@ -201,12 +319,12 @@ jobs:
             }
 
             Future<void> cycleLoopMode() async {
-              final next = switch (player.loopMode) {
+              final nextMode = switch (player.loopMode) {
                 LoopMode.off => LoopMode.all,
                 LoopMode.all => LoopMode.one,
                 LoopMode.one => LoopMode.off,
               };
-              await player.setLoopMode(next);
+              await player.setLoopMode(nextMode);
               notifyListeners();
             }
 
@@ -228,8 +346,8 @@ jobs:
               super.dispose();
             }
           }
-          EOF_FILE_3
-          cat > lib/screens/library_screen.dart <<'EOF_FILE_4'
+          EOF_FILE_4
+          cat > lib/screens/library_screen.dart <<'EOF_FILE_5'
           import 'package:flutter/material.dart';
           import 'package:provider/provider.dart';
 
@@ -303,8 +421,8 @@ jobs:
               }
             }
           }
-          EOF_FILE_4
-          cat > lib/screens/now_playing_screen.dart <<'EOF_FILE_5'
+          EOF_FILE_5
+          cat > lib/screens/now_playing_screen.dart <<'EOF_FILE_6'
           import 'package:flutter/material.dart';
           import 'package:just_audio/just_audio.dart';
           import 'package:provider/provider.dart';
@@ -367,7 +485,8 @@ jobs:
                       final pos = posSnap.data ?? Duration.zero;
                       final max = total.inMilliseconds.toDouble();
                       final safeMax = max > 0 ? max : 1.0;
-                      final value = pos.inMilliseconds.toDouble().clamp(0.0, safeMax);
+                      final double value =
+                          pos.inMilliseconds.toDouble().clamp(0.0, safeMax).toDouble();
                       return Column(
                         children: [
                           Slider(
@@ -440,19 +559,27 @@ jobs:
               );
             }
           }
-          EOF_FILE_5
-          cat > lib/services/library_service.dart <<'EOF_FILE_6'
-          import 'package:on_audio_query/on_audio_query.dart';
+          EOF_FILE_6
+          cat > lib/services/library_service.dart <<'EOF_FILE_7'
+          import 'dart:typed_data';
+
+          import 'package:flutter/services.dart';
           import 'package:permission_handler/permission_handler.dart';
 
           import '../models/track.dart';
 
-          /// Se encarga de pedir permisos y leer las canciones del dispositivo.
+          /// Pide permisos y lee las canciones del dispositivo.
+          /// La lectura la hace codigo Kotlin propio (android MainActivity.kt)
+          /// mediante un MethodChannel, sin depender de plugins externos.
           class LibraryService {
-            final OnAudioQuery _query = OnAudioQuery();
+            static const MethodChannel _channel = MethodChannel('mi_reproductor/media');
 
             Future<bool> requestPermission() async {
-              // Android 13+ usa READ_MEDIA_AUDIO; versiones anteriores usan storage.
+              // Permiso para mostrar la notificacion del reproductor (Android 13+).
+              // No bloquea nada si el usuario lo rechaza.
+              await Permission.notification.request();
+
+              // Android 13+ usa "audio"; versiones anteriores usan "storage".
               final audio = await Permission.audio.request();
               if (audio.isGranted) return true;
               final storage = await Permission.storage.request();
@@ -460,21 +587,19 @@ jobs:
             }
 
             Future<List<Track>> fetchTracks() async {
-              final songs = await _query.querySongs(
-                sortType: SongSortType.TITLE,
-                orderType: OrderType.ASC_OR_SMALLER,
-                uriType: UriType.EXTERNAL,
-                ignoreCase: true,
-              );
-
-              return songs
-                  .where((s) => (s.isMusic ?? true) && (s.uri != null))
-                  .map(Track.fromSongModel)
+              final raw = await _channel.invokeListMethod<Map>('querySongs') ?? <Map>[];
+              return raw
+                  .map((m) => Track.fromMap(Map<String, dynamic>.from(m)))
+                  .where((t) => t.uri.isNotEmpty)
                   .toList();
             }
+
+            static Future<Uint8List?> fetchArtwork(int trackId) {
+              return _channel.invokeMethod<Uint8List>('queryArtwork', {'id': trackId});
+            }
           }
-          EOF_FILE_6
-          cat > lib/theme/app_theme.dart <<'EOF_FILE_7'
+          EOF_FILE_7
+          cat > lib/theme/app_theme.dart <<'EOF_FILE_8'
           import 'package:flutter/material.dart';
 
           /// TODO(DISEÑO): Aquí defines colores, tipografías y formas globales.
@@ -514,12 +639,15 @@ jobs:
                   ),
                 );
           }
-          EOF_FILE_7
-          cat > lib/widgets/artwork.dart <<'EOF_FILE_8'
-          import 'package:flutter/material.dart';
-          import 'package:on_audio_query/on_audio_query.dart';
+          EOF_FILE_8
+          cat > lib/widgets/artwork.dart <<'EOF_FILE_9'
+          import 'dart:typed_data';
 
-          /// Carátula del álbum. Controla tamaño y borde desde aquí.
+          import 'package:flutter/material.dart';
+
+          import '../services/library_service.dart';
+
+          /// Caratula del album. Controla tamano y borde desde aqui.
           class Artwork extends StatelessWidget {
             final int trackId;
             final double size;
@@ -532,30 +660,51 @@ jobs:
               this.borderRadius = 8,
             });
 
+            // Guarda las caratulas ya pedidas para no leerlas otra vez al hacer scroll.
+            static final Map<int, Future<Uint8List?>> _cache = {};
+
+            Future<Uint8List?> _load() {
+              if (_cache.length > 300) _cache.clear();
+              return _cache.putIfAbsent(trackId, () => LibraryService.fetchArtwork(trackId));
+            }
+
             @override
             Widget build(BuildContext context) {
-              return QueryArtworkWidget(
-                id: trackId,
-                type: ArtworkType.AUDIO,
-                artworkWidth: size,
-                artworkHeight: size,
-                artworkFit: BoxFit.cover,
-                artworkBorder: BorderRadius.circular(borderRadius),
-                keepOldArtwork: true,
-                nullArtworkWidget: Container(
+              final pixelRatio = MediaQuery.of(context).devicePixelRatio;
+              final placeholder = Container(
+                width: size,
+                height: size,
+                color: Theme.of(context).colorScheme.surface,
+                child: const Icon(Icons.music_note),
+              );
+
+              return ClipRRect(
+                borderRadius: BorderRadius.circular(borderRadius),
+                child: SizedBox(
                   width: size,
                   height: size,
-                  decoration: BoxDecoration(
-                    color: Theme.of(context).colorScheme.surface,
-                    borderRadius: BorderRadius.circular(borderRadius),
+                  child: FutureBuilder<Uint8List?>(
+                    future: _load(),
+                    builder: (context, snapshot) {
+                      final bytes = snapshot.data;
+                      if (bytes == null || bytes.isEmpty) return placeholder;
+                      return Image.memory(
+                        bytes,
+                        width: size,
+                        height: size,
+                        fit: BoxFit.cover,
+                        cacheWidth: (size * pixelRatio).round(),
+                        gaplessPlayback: true,
+                        errorBuilder: (_, __, ___) => placeholder,
+                      );
+                    },
                   ),
-                  child: const Icon(Icons.music_note),
                 ),
               );
             }
           }
-          EOF_FILE_8
-          cat > lib/widgets/mini_player.dart <<'EOF_FILE_9'
+          EOF_FILE_9
+          cat > lib/widgets/mini_player.dart <<'EOF_FILE_10'
           import 'package:flutter/material.dart';
           import 'package:just_audio/just_audio.dart';
           import 'package:provider/provider.dart';
@@ -579,7 +728,9 @@ jobs:
                 onTap: () => Navigator.of(context).push(
                   MaterialPageRoute(builder: (_) => const NowPlayingScreen()),
                 ),
-                child: Container(
+                child: SafeArea(
+                  top: false,
+                  child: Container(
                   height: 68,
                   padding: const EdgeInsets.symmetric(horizontal: 12),
                   color: Theme.of(context).colorScheme.surface,
@@ -618,11 +769,12 @@ jobs:
                     ],
                   ),
                 ),
+                ),
               );
             }
           }
-          EOF_FILE_9
-          cat > lib/widgets/song_tile.dart <<'EOF_FILE_10'
+          EOF_FILE_10
+          cat > lib/widgets/song_tile.dart <<'EOF_FILE_11'
           import 'package:flutter/material.dart';
 
           import '../models/track.dart';
@@ -671,7 +823,7 @@ jobs:
               return '$m:$s';
             }
           }
-          EOF_FILE_10
+          EOF_FILE_11
           cat > ci/patch.py <<'EOF_PATCH'
           import re, glob
           root = 'app'
@@ -684,6 +836,7 @@ jobs:
           perms = """    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>
               <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
               <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
           """
@@ -706,11 +859,10 @@ jobs:
           open(mf, 'w', encoding='utf-8').write(s)
 
           # --- MainActivity ---
+          import shutil
           for f in glob.glob(root + '/android/app/src/main/kotlin/**/MainActivity.kt', recursive=True):
-              open(f, 'w', encoding='utf-8').write(
-                  "package com.example.mi_reproductor\n\n"
-                  "import com.ryanheise.audioservice.AudioServiceActivity\n\n"
-                  "class MainActivity : AudioServiceActivity()\n")
+              shutil.copyfile('src/android_setup/MainActivity.kt', f)
+              print('MainActivity reemplazado:', f)
 
           # --- minSdk 23 ---
           for f, new in ((root + '/android/app/build.gradle.kts', 'minSdk = 23'),
@@ -754,11 +906,11 @@ jobs:
           rm -rf app/lib
           cp -r src/lib app/lib
           cd app
-          flutter pub add just_audio just_audio_background on_audio_query permission_handler provider
+          flutter pub add just_audio just_audio_background permission_handler provider
           cd ..
           python3 src/ci/patch.py
           cd app
-          flutter build apk --release
+          flutter build apk --release --no-shrink
 
       - uses: actions/upload-artifact@v4
         with:
