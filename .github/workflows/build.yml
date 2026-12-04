@@ -1,179 +1,418 @@
 name: Build APK
-
+ 
 on:
-  workflow_dispatch:
   push:
-
+  workflow_dispatch:
+ 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-java@v4
+      - name: Instalar Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
-      - uses: subosito/flutter-action@v2
+ 
+      - name: Instalar Flutter
+        uses: subosito/flutter-action@v2
         with:
           channel: stable
-
+          cache: true
+ 
       - name: Crear proyecto, aplicar codigo y compilar
-        shell: bash
         run: |
           set -e
-          mkdir -p src
-          cd src
-
-          mkdir -p ci android_setup lib/models lib/services lib/providers lib/screens lib/widgets lib/theme
-          cat > android_setup/MainActivity.kt <<'EOF_FILE_0'
-          package com.example.mi_reproductor
-
-          import android.content.ContentUris
-          import android.media.MediaMetadataRetriever
-          import android.os.Build
-          import android.os.Handler
-          import android.os.Looper
-          import android.provider.MediaStore
-          import com.ryanheise.audioservice.AudioServiceActivity
-          import io.flutter.embedding.engine.FlutterEngine
-          import io.flutter.plugin.common.MethodChannel
-          import java.util.concurrent.Executors
-
-          // Extiende AudioServiceActivity (necesario para la reproduccion en segundo plano)
-          // y ademas expone dos funciones a Flutter: leer canciones y leer caratulas.
-          class MainActivity : AudioServiceActivity() {
-
-              private val channelName = "mi_reproductor/media"
-              private val executor = Executors.newFixedThreadPool(2)
-              private val mainHandler = Handler(Looper.getMainLooper())
-
-              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
-                  super.configureFlutterEngine(flutterEngine)
-
-                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
-                      .setMethodCallHandler { call, result ->
-                          when (call.method) {
-                              "querySongs" -> runAsync(result) { querySongs() }
-                              "queryArtwork" -> {
-                                  val id = call.argument<Number>("id")?.toLong()
-                                  if (id == null) {
-                                      result.error("ARG", "Falta el id", null)
-                                  } else {
-                                      runAsync(result) { queryArtwork(id) }
-                                  }
-                              }
-                              else -> result.notImplemented()
-                          }
-                      }
-              }
-
-              private fun runAsync(result: MethodChannel.Result, work: () -> Any?) {
-                  executor.execute {
-                      try {
-                          val data = work()
-                          mainHandler.post { result.success(data) }
-                      } catch (e: Exception) {
-                          mainHandler.post { result.error("ERROR", e.message, null) }
-                      }
-                  }
-              }
-
-              private fun audioCollection() =
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                      MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
-                  } else {
-                      MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-                  }
-
-              private fun querySongs(): List<Map<String, Any?>> {
-                  val collection = audioCollection()
-                  val projection = arrayOf(
-                      MediaStore.Audio.Media._ID,
-                      MediaStore.Audio.Media.TITLE,
-                      MediaStore.Audio.Media.ARTIST,
-                      MediaStore.Audio.Media.ALBUM,
-                      MediaStore.Audio.Media.DURATION
-                  )
-                  val selection = MediaStore.Audio.Media.IS_MUSIC + " != 0"
-                  val sortOrder = MediaStore.Audio.Media.TITLE + " COLLATE NOCASE ASC"
-
-                  val songs = ArrayList<Map<String, Any?>>()
-                  contentResolver.query(collection, projection, selection, null, sortOrder)?.use { c ->
-                      val idCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
-                      val titleCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
-                      val artistCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
-                      val albumCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
-                      val durCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
-
-                      while (c.moveToNext()) {
-                          val id = c.getLong(idCol)
-                          val uri = ContentUris.withAppendedId(collection, id)
-                          val song = HashMap<String, Any?>()
-                          song["id"] = id
-                          song["title"] = c.getString(titleCol)
-                          song["artist"] = c.getString(artistCol)
-                          song["album"] = c.getString(albumCol)
-                          song["duration"] = c.getLong(durCol)
-                          song["uri"] = uri.toString()
-                          songs.add(song)
-                      }
-                  }
-                  return songs
-              }
-
-              private fun queryArtwork(id: Long): ByteArray? {
-                  val uri = ContentUris.withAppendedId(audioCollection(), id)
-                  val retriever = MediaMetadataRetriever()
-                  return try {
-                      retriever.setDataSource(this, uri)
-                      retriever.embeddedPicture
-                  } catch (e: Exception) {
-                      null
-                  } finally {
-                      try {
-                          retriever.release()
-                      } catch (e: Exception) {
-                          // ignorar
-                      }
-                  }
-              }
-          }
-          EOF_FILE_0
-          cat > lib/main.dart <<'EOF_FILE_1'
-          import 'package:flutter/material.dart';
+          flutter create --org com.example --project-name mi_reproductor --platforms android mi_reproductor
+          cd mi_reproductor
+          flutter pub add just_audio just_audio_background
+          rm -rf test
+          cat > lib/backend.dart <<'EOF_BACKEND_DART'
+          // =====================================================================
+          // CAPA DE DATOS (la parte que NO es diseño)
+          // - Lee las canciones del telefono (via Kotlin / MediaStore)
+          // - Reproduce el audio (just_audio + just_audio_background)
+          // El diseño vive en main.dart. Normalmente no necesitas tocar este archivo.
+          // =====================================================================
+ 
+          import 'dart:async';
+          import 'dart:typed_data';
+ 
+          import 'package:flutter/foundation.dart';
+          import 'package:flutter/services.dart';
+          import 'package:just_audio/just_audio.dart';
           import 'package:just_audio_background/just_audio_background.dart';
-          import 'package:provider/provider.dart';
-
-          import 'providers/library_provider.dart';
-          import 'providers/player_provider.dart';
-          import 'screens/library_screen.dart';
-          import 'theme/app_theme.dart';
-
-          Future<void> main() async {
-            WidgetsFlutterBinding.ensureInitialized();
-
-            // Permite controles en la notificación y pantalla de bloqueo,
-            // y que la música siga sonando en segundo plano.
-            await JustAudioBackground.init(
-              androidNotificationChannelId: 'com.example.mi_reproductor.channel.audio',
-              androidNotificationChannelName: 'Reproducción de música',
+ 
+          Future<void> initAudioBackground() {
+            return JustAudioBackground.init(
+              androidNotificationChannelId: 'com.example.mi_reproductor.audio',
+              androidNotificationChannelName: 'Reproduccion de musica',
               androidNotificationOngoing: true,
             );
-
-            runApp(
-              MultiProvider(
-                providers: [
-                  ChangeNotifierProvider(create: (_) => LibraryProvider()..load()),
-                  ChangeNotifierProvider(create: (_) => PlayerProvider()),
-                ],
-                child: const MyApp(),
+          }
+ 
+          // ---------------------------------------------------------------------
+          // CANCION
+          // ---------------------------------------------------------------------
+          class Track {
+            final int id;
+            final String title;
+            final String artist;
+            final String album;
+            final Duration duration;
+ 
+            const Track({
+              required this.id,
+              required this.title,
+              required this.artist,
+              required this.album,
+              required this.duration,
+            });
+ 
+            factory Track.fromMap(Map<String, dynamic> m) {
+              return Track(
+                id: (m['id'] as num).toInt(),
+                title: _clean(m['title'], 'Sin titulo'),
+                artist: _clean(m['artist'], 'Artista desconocido'),
+                album: _clean(m['album'], 'Album desconocido'),
+                duration: Duration(milliseconds: (m['duration'] as num?)?.toInt() ?? 0),
+              );
+            }
+ 
+            Uri get uri => Uri.parse('content://media/external/audio/media/$id');
+          }
+ 
+          String _clean(Object? value, String fallback) {
+            final s = value is String ? value.trim() : '';
+            if (s.isEmpty || s == '<unknown>') return fallback;
+            return s;
+          }
+ 
+          // ---------------------------------------------------------------------
+          // PUENTE CON KOTLIN (MainActivity.kt)
+          // ---------------------------------------------------------------------
+          class MediaService {
+            static const MethodChannel _channel = MethodChannel('mi_reproductor/media');
+ 
+            static Future<bool> hasPermission() async {
+              return (await _channel.invokeMethod<bool>('hasPermission')) ?? false;
+            }
+ 
+            static Future<bool> requestPermission() async {
+              return (await _channel.invokeMethod<bool>('requestPermission')) ?? false;
+            }
+ 
+            static Future<List<Track>> querySongs() async {
+              final raw = await _channel.invokeMethod<List<dynamic>>('querySongs');
+              final list = raw ?? const <dynamic>[];
+              return [
+                for (final item in list)
+                  Track.fromMap(Map<String, dynamic>.from(item as Map)),
+              ];
+            }
+ 
+            static Future<Uint8List?> artwork(int id) async {
+              try {
+                return await _channel.invokeMethod<Uint8List>('artwork', {
+                  'id': id,
+                  'size': 512,
+                });
+              } catch (_) {
+                return null;
+              }
+            }
+          }
+ 
+          // Guarda las caratulas ya cargadas (maximo 300) para no pedirlas de nuevo.
+          class ArtworkCache {
+            static final Map<int, Future<Uint8List?>> _cache = {};
+ 
+            static Future<Uint8List?> get(int id) {
+              final existing = _cache[id];
+              if (existing != null) return existing;
+              if (_cache.length >= 300) {
+                _cache.remove(_cache.keys.first);
+              }
+              return _cache[id] = MediaService.artwork(id);
+            }
+          }
+ 
+          // ---------------------------------------------------------------------
+          // BIBLIOTECA: permisos + lista de canciones
+          // ---------------------------------------------------------------------
+          class MusicLibrary extends ChangeNotifier {
+            List<Track> tracks = const [];
+            bool loading = true;
+            bool permissionDenied = false;
+            String? error;
+ 
+            Future<void> load() async {
+              loading = true;
+              permissionDenied = false;
+              error = null;
+              notifyListeners();
+              try {
+                var ok = await MediaService.hasPermission();
+                if (!ok) ok = await MediaService.requestPermission();
+                if (!ok) {
+                  permissionDenied = true;
+                } else {
+                  tracks = await MediaService.querySongs();
+                  player.setQueue(tracks);
+                }
+              } catch (e) {
+                error = '$e';
+              }
+              loading = false;
+              notifyListeners();
+            }
+          }
+ 
+          final MusicLibrary musicLibrary = MusicLibrary();
+ 
+          // ---------------------------------------------------------------------
+          // REPRODUCTOR REAL
+          // Misma interfaz que el reproductor simulado de DartPad.
+          // ---------------------------------------------------------------------
+          class AppPlayer extends ChangeNotifier {
+            AppPlayer() {
+              _listen();
+            }
+ 
+            final AudioPlayer _audio = AudioPlayer();
+            List<Track> queue = const [];
+            bool _loaded = false;
+ 
+            int index = 0;
+            bool hasTrack = false;
+            bool playing = false;
+            bool shuffleEnabled = false;
+            int loopMode = 0; // 0 = desactivado, 1 = repetir todo, 2 = repetir una
+            String? lastError;
+ 
+            // La posicion se actualiza muy seguido, por eso va aparte.
+            final ValueNotifier<Duration> positionNotifier = ValueNotifier(Duration.zero);
+            Duration get position => positionNotifier.value;
+ 
+            Track? get currentTrack {
+              if (!hasTrack || index < 0 || index >= queue.length) return null;
+              return queue[index];
+            }
+ 
+            void _listen() {
+              _audio.playerStateStream.listen((state) {
+                final isPlaying =
+                    state.playing && state.processingState != ProcessingState.completed;
+                if (isPlaying != playing) {
+                  playing = isPlaying;
+                  notifyListeners();
+                }
+              });
+              _audio.positionStream.listen((p) {
+                positionNotifier.value = p;
+              });
+              _audio.currentIndexStream.listen((i) {
+                if (i != null && i != index && i >= 0 && i < queue.length) {
+                  index = i;
+                  notifyListeners();
+                }
+              });
+              _audio.playbackEventStream.listen(
+                (_) {},
+                onError: (Object e, StackTrace st) {
+                  lastError = 'No se pudo reproducir esta cancion';
+                  notifyListeners();
+                },
+              );
+            }
+ 
+            void setQueue(List<Track> tracks) {
+              queue = tracks;
+              _loaded = false;
+              hasTrack = false;
+              playing = false;
+              index = 0;
+              unawaited(_audio.stop());
+              notifyListeners();
+            }
+ 
+            Future<void> playAt(int i) async {
+              if (i < 0 || i >= queue.length) return;
+              lastError = null;
+              try {
+                if (!_loaded) {
+                  await _audio.setAudioSources(
+                    [
+                      for (final t in queue)
+                        AudioSource.uri(
+                          t.uri,
+                          tag: MediaItem(
+                            id: '${t.id}',
+                            title: t.title,
+                            artist: t.artist,
+                            album: t.album,
+                            duration: t.duration,
+                          ),
+                        ),
+                    ],
+                    initialIndex: i,
+                  );
+                  _loaded = true;
+                } else {
+                  await _audio.seek(Duration.zero, index: i);
+                }
+                index = i;
+                hasTrack = true;
+                notifyListeners();
+                unawaited(_audio.play().catchError((Object e) {}));
+              } catch (e) {
+                lastError = 'No se pudo reproducir: $e';
+                notifyListeners();
+              }
+            }
+ 
+            Future<void> togglePlay() async {
+              if (!hasTrack) return;
+              if (_audio.playing &&
+                  _audio.processingState != ProcessingState.completed) {
+                await _audio.pause();
+                return;
+              }
+              if (_audio.processingState == ProcessingState.completed) {
+                await _audio.seek(Duration.zero, index: 0);
+              }
+              unawaited(_audio.play().catchError((Object e) {}));
+            }
+ 
+            void next() {
+              if (!hasTrack) return;
+              if (_audio.hasNext) unawaited(_audio.seekToNext());
+            }
+ 
+            void previous() {
+              if (!hasTrack) return;
+              if (position > const Duration(seconds: 3) || !_audio.hasPrevious) {
+                seek(Duration.zero);
+              } else {
+                unawaited(_audio.seekToPrevious());
+              }
+            }
+ 
+            void seek(Duration p) {
+              positionNotifier.value = p;
+              unawaited(_audio.seek(p));
+            }
+ 
+            Future<void> toggleShuffle() async {
+              shuffleEnabled = !shuffleEnabled;
+              notifyListeners();
+              await _audio.setShuffleModeEnabled(shuffleEnabled);
+              if (shuffleEnabled) await _audio.shuffle();
+            }
+ 
+            void cycleLoopMode() {
+              loopMode = (loopMode + 1) % 3;
+              unawaited(
+                _audio.setLoopMode(
+                  loopMode == 0
+                      ? LoopMode.off
+                      : loopMode == 1
+                          ? LoopMode.all
+                          : LoopMode.one,
+                ),
+              );
+              notifyListeners();
+            }
+          }
+ 
+          final AppPlayer player = AppPlayer();
+          EOF_BACKEND_DART
+          cat > lib/main.dart <<'EOF_MAIN_DART'
+          // =====================================================================
+          // MI REPRODUCTOR — DISEÑO (esta es la version real, con musica del telefono)
+          // Es el mismo diseño de tu DartPad. Lo que cambia es de donde salen los
+          // datos: backend.dart lee tu musica y reproduce el audio de verdad.
+          // =====================================================================
+ 
+          import 'dart:typed_data';
+ 
+          import 'package:flutter/material.dart';
+ 
+          import 'backend.dart';
+ 
+          Future<void> main() async {
+            WidgetsFlutterBinding.ensureInitialized();
+            await initAudioBackground();
+            runApp(const MyApp());
+          }
+ 
+          // ---------------------------------------------------------------------
+          // TEMA
+          // ---------------------------------------------------------------------
+          class AppTheme {
+            static const Color background = Color(0xFF000000);
+            static const Color surface = Color(0xFF141414);
+            static const Color textPrimary = Colors.white;
+            static const Color textSecondary = Color(0xFFD5D5D5);
+            static const Color selectedTrackTitle = Color(0xFFFFF176);
+ 
+            static const double radiusMiniPlayer = 30;
+            static const double radiusNavBar = 32;
+ 
+            static ThemeData get dark => ThemeData(
+              useMaterial3: true,
+              brightness: Brightness.dark,
+              scaffoldBackgroundColor: background,
+              colorScheme: const ColorScheme.dark(
+                primary: Colors.white,
+                onPrimary: Colors.black,
+                surface: surface,
+              ),
+              appBarTheme: const AppBarTheme(
+                backgroundColor: background,
+                surfaceTintColor: Colors.transparent,
+                elevation: 0,
+                centerTitle: false,
+              ),
+              textTheme: const TextTheme(
+                titleLarge: TextStyle(
+                  color: textPrimary,
+                  fontSize: 23,
+                  fontWeight: FontWeight.w600,
+                ),
+                titleMedium: TextStyle(color: textPrimary, fontWeight: FontWeight.w600),
+                bodyMedium: TextStyle(color: textSecondary),
+              ),
+              sliderTheme: const SliderThemeData(
+                trackHeight: 3,
+                activeTrackColor: Colors.white,
+                inactiveTrackColor: Colors.white24,
+                thumbColor: Colors.white,
+                overlayColor: Colors.white12,
               ),
             );
           }
-
+ 
+          String fmt(Duration d) =>
+              '${d.inMinutes}:${(d.inSeconds % 60).toString().padLeft(2, '0')}';
+ 
+          // Quita tildes y mayúsculas para comparar textos
+          String normalize(String s) {
+            const from = 'áàäâéèëêíìïîóòöôúùüûñ';
+            const to = 'aaaaeeeeiiiioooouuuun';
+            var out = s.toLowerCase();
+            for (var i = 0; i < from.length; i++) {
+              out = out.replaceAll(from[i], to[i]);
+            }
+            return out;
+          }
+ 
+          // ---------------------------------------------------------------------
+          // APLICACIÓN
+          // ---------------------------------------------------------------------
           class MyApp extends StatelessWidget {
             const MyApp({super.key});
-
+ 
             @override
             Widget build(BuildContext context) {
               return MaterialApp(
@@ -184,518 +423,58 @@ jobs:
               );
             }
           }
-          EOF_FILE_1
-          cat > lib/models/track.dart <<'EOF_FILE_2'
-          /// Modelo propio de cancion.
-          class Track {
-            final int id;
-            final String title;
-            final String artist;
-            final String album;
-            final String uri; // content://media/... (lo que reproduce just_audio)
-            final Duration duration;
-
-            const Track({
-              required this.id,
-              required this.title,
-              required this.artist,
-              required this.album,
-              required this.uri,
-              required this.duration,
-            });
-
-            /// Crea un Track desde los datos que manda Kotlin (MainActivity.kt).
-            factory Track.fromMap(Map<String, dynamic> m) {
-              String clean(dynamic v, String fallback) {
-                final s = (v as String?)?.trim();
-                if (s == null || s.isEmpty || s == '<unknown>') return fallback;
-                return s;
-              }
-
-              return Track(
-                id: (m['id'] as num).toInt(),
-                title: clean(m['title'], 'Sin titulo'),
-                artist: clean(m['artist'], 'Artista desconocido'),
-                album: clean(m['album'], 'Album desconocido'),
-                uri: (m['uri'] as String?) ?? '',
-                duration: Duration(milliseconds: ((m['duration'] as num?) ?? 0).toInt()),
-              );
-            }
-          }
-          EOF_FILE_2
-          cat > lib/providers/library_provider.dart <<'EOF_FILE_3'
-          import 'package:flutter/foundation.dart';
-
-          import '../models/track.dart';
-          import '../services/library_service.dart';
-
-          enum LibraryStatus { loading, ready, permissionDenied, error }
-
-          class LibraryProvider extends ChangeNotifier {
-            final LibraryService _service = LibraryService();
-
-            LibraryStatus status = LibraryStatus.loading;
-            List<Track> tracks = [];
-
-            Future<void> load() async {
-              status = LibraryStatus.loading;
-              notifyListeners();
-              try {
-                final ok = await _service.requestPermission();
-                if (!ok) {
-                  status = LibraryStatus.permissionDenied;
-                } else {
-                  tracks = await _service.fetchTracks();
-                  status = LibraryStatus.ready;
-                }
-              } catch (e) {
-                debugPrint('Error cargando librería: $e');
-                status = LibraryStatus.error;
-              }
-              notifyListeners();
-            }
-          }
-          EOF_FILE_3
-          cat > lib/providers/player_provider.dart <<'EOF_FILE_4'
-          import 'package:flutter/foundation.dart';
-          import 'package:just_audio/just_audio.dart';
-          import 'package:just_audio_background/just_audio_background.dart';
-
-          import '../models/track.dart';
-
-          /// Controla la reproducción. La UI solo llama a estos métodos
-          /// y escucha los streams de [player] para saber qué pasa.
-          class PlayerProvider extends ChangeNotifier {
-            final AudioPlayer player = AudioPlayer();
-
-            List<Track> _queue = [];
-            int _currentIndex = 0;
-
-            PlayerProvider() {
-              // Se dispara cada vez que cambia la canción (siguiente, anterior, automática).
-              player.currentIndexStream.listen((i) {
-                if (i != null && i != _currentIndex) {
-                  _currentIndex = i;
-                  notifyListeners();
-                }
-              });
-            }
-
-            // ---------- Estado ----------
-            List<Track> get queue => _queue;
-            bool get hasTrack => _queue.isNotEmpty;
-            Track? get currentTrack => hasTrack ? _queue[_currentIndex] : null;
-            bool get shuffleEnabled => player.shuffleModeEnabled;
-            LoopMode get loopMode => player.loopMode;
-
-            // ---------- Acciones ----------
-            /// Reproduce una lista completa empezando por [startIndex].
-            Future<void> playQueue(List<Track> tracks, int startIndex) async {
-              _queue = tracks;
-              _currentIndex = startIndex;
-              notifyListeners();
-              try {
-                await player.setAudioSources(
-                  tracks.map(_toSource).toList(),
-                  initialIndex: startIndex,
-                  initialPosition: Duration.zero,
-                );
-                await player.play();
-              } catch (e) {
-                debugPrint('Error al reproducir: $e');
-              }
-            }
-
-            Future<void> togglePlay() => player.playing ? player.pause() : player.play();
-            Future<void> next() => player.seekToNext();
-            Future<void> previous() => player.seekToPrevious();
-            Future<void> seek(Duration position) => player.seek(position);
-
-            Future<void> toggleShuffle() async {
-              final enable = !player.shuffleModeEnabled;
-              await player.setShuffleModeEnabled(enable);
-              if (enable) await player.shuffle();
-              notifyListeners();
-            }
-
-            Future<void> cycleLoopMode() async {
-              final nextMode = switch (player.loopMode) {
-                LoopMode.off => LoopMode.all,
-                LoopMode.all => LoopMode.one,
-                LoopMode.one => LoopMode.off,
-              };
-              await player.setLoopMode(nextMode);
-              notifyListeners();
-            }
-
-            AudioSource _toSource(Track t) => AudioSource.uri(
-                  Uri.parse(t.uri),
-                  // El "tag" alimenta la notificación y la pantalla de bloqueo.
-                  tag: MediaItem(
-                    id: t.id.toString(),
-                    title: t.title,
-                    artist: t.artist,
-                    album: t.album,
-                    duration: t.duration,
-                  ),
-                );
-
-            @override
-            void dispose() {
-              player.dispose();
-              super.dispose();
-            }
-          }
-          EOF_FILE_4
-          cat > lib/screens/library_screen.dart <<'EOF_FILE_5'
-          import 'package:flutter/material.dart';
-          import 'package:provider/provider.dart';
-
-          import '../providers/library_provider.dart';
-          import '../providers/player_provider.dart';
-          import '../widgets/mini_player.dart';
-          import '../widgets/song_tile.dart';
-
-          /// Pantalla principal: lista de canciones locales.
-          /// TODO(DISEÑO): AppBar, pestañas (canciones/álbumes/artistas), buscador, etc.
-          class LibraryScreen extends StatelessWidget {
-            const LibraryScreen({super.key});
-
-            @override
-            Widget build(BuildContext context) {
-              final library = context.watch<LibraryProvider>();
-              final player = context.watch<PlayerProvider>();
-
-              return Scaffold(
-                appBar: AppBar(title: const Text('Mi música')),
-                body: _buildBody(context, library, player),
-                bottomNavigationBar: const MiniPlayer(),
-              );
-            }
-
-            Widget _buildBody(
-                BuildContext context, LibraryProvider library, PlayerProvider player) {
-              switch (library.status) {
-                case LibraryStatus.loading:
-                  return const Center(child: CircularProgressIndicator());
-
-                case LibraryStatus.permissionDenied:
-                  return Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Text('Necesitamos permiso para leer tu música.'),
-                        const SizedBox(height: 12),
-                        ElevatedButton(
-                          onPressed: library.load,
-                          child: const Text('Dar permiso'),
-                        ),
-                      ],
-                    ),
-                  );
-
-                case LibraryStatus.error:
-                  return Center(
-                    child: ElevatedButton(
-                      onPressed: library.load,
-                      child: const Text('Reintentar'),
-                    ),
-                  );
-
-                case LibraryStatus.ready:
-                  if (library.tracks.isEmpty) {
-                    return const Center(
-                        child: Text('No se encontró música en el dispositivo.'));
-                  }
-                  return ListView.builder(
-                    itemCount: library.tracks.length,
-                    itemBuilder: (_, i) {
-                      final track = library.tracks[i];
-                      return SongTile(
-                        track: track,
-                        isPlaying: player.currentTrack?.id == track.id,
-                        onTap: () => player.playQueue(library.tracks, i),
-                      );
-                    },
-                  );
-              }
-            }
-          }
-          EOF_FILE_5
-          cat > lib/screens/now_playing_screen.dart <<'EOF_FILE_6'
-          import 'package:flutter/material.dart';
-          import 'package:just_audio/just_audio.dart';
-          import 'package:provider/provider.dart';
-
-          import '../providers/player_provider.dart';
-          import '../widgets/artwork.dart';
-
-          /// Pantalla de reproducción completa.
-          /// TODO(DISEÑO): aquí es donde más vas a trabajar (layout, carátula, botones).
-          class NowPlayingScreen extends StatelessWidget {
-            const NowPlayingScreen({super.key});
-
-            @override
-            Widget build(BuildContext context) {
-              final p = context.watch<PlayerProvider>();
-              final track = p.currentTrack;
-              if (track == null) return const Scaffold();
-
-              return Scaffold(
-                appBar: AppBar(title: const Text('Reproduciendo')),
-                body: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    children: [
-                      const Spacer(),
-                      Artwork(trackId: track.id, size: 300, borderRadius: 16),
-                      const Spacer(),
-                      Text(track.title,
-                          textAlign: TextAlign.center,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleLarge),
-                      const SizedBox(height: 4),
-                      Text(track.artist),
-                      const SizedBox(height: 24),
-                      _ProgressBar(player: p.player),
-                      const SizedBox(height: 16),
-                      _Controls(provider: p),
-                      const Spacer(),
-                    ],
-                  ),
-                ),
-              );
-            }
-          }
-
-          class _ProgressBar extends StatelessWidget {
-            final AudioPlayer player;
-            const _ProgressBar({required this.player});
-
-            @override
-            Widget build(BuildContext context) {
-              return StreamBuilder<Duration?>(
-                stream: player.durationStream,
-                builder: (_, durSnap) {
-                  final total = durSnap.data ?? Duration.zero;
-                  return StreamBuilder<Duration>(
-                    stream: player.positionStream,
-                    builder: (_, posSnap) {
-                      final pos = posSnap.data ?? Duration.zero;
-                      final max = total.inMilliseconds.toDouble();
-                      final safeMax = max > 0 ? max : 1.0;
-                      final double value =
-                          pos.inMilliseconds.toDouble().clamp(0.0, safeMax).toDouble();
-                      return Column(
-                        children: [
-                          Slider(
-                            min: 0,
-                            max: safeMax,
-                            value: value,
-                            onChanged: (v) =>
-                                player.seek(Duration(milliseconds: v.toInt())),
-                          ),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [Text(_fmt(pos)), Text(_fmt(total))],
-                          ),
-                        ],
-                      );
-                    },
-                  );
-                },
-              );
-            }
-
-            String _fmt(Duration d) =>
-                '${d.inMinutes}:${(d.inSeconds % 60).toString().padLeft(2, '0')}';
-          }
-
-          class _Controls extends StatelessWidget {
-            final PlayerProvider provider;
-            const _Controls({required this.provider});
-
-            @override
-            Widget build(BuildContext context) {
-              final primary = Theme.of(context).colorScheme.primary;
-              return Row(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                children: [
-                  IconButton(
-                    icon: Icon(Icons.shuffle,
-                        color: provider.shuffleEnabled ? primary : null),
-                    onPressed: provider.toggleShuffle,
-                  ),
-                  IconButton(
-                    iconSize: 40,
-                    icon: const Icon(Icons.skip_previous),
-                    onPressed: provider.previous,
-                  ),
-                  StreamBuilder<PlayerState>(
-                    stream: provider.player.playerStateStream,
-                    builder: (_, snap) {
-                      final playing = snap.data?.playing ?? false;
-                      return IconButton(
-                        iconSize: 64,
-                        icon: Icon(playing ? Icons.pause_circle : Icons.play_circle),
-                        onPressed: provider.togglePlay,
-                      );
-                    },
-                  ),
-                  IconButton(
-                    iconSize: 40,
-                    icon: const Icon(Icons.skip_next),
-                    onPressed: provider.next,
-                  ),
-                  IconButton(
-                    icon: Icon(
-                      provider.loopMode == LoopMode.one ? Icons.repeat_one : Icons.repeat,
-                      color: provider.loopMode == LoopMode.off ? null : primary,
-                    ),
-                    onPressed: provider.cycleLoopMode,
-                  ),
-                ],
-              );
-            }
-          }
-          EOF_FILE_6
-          cat > lib/services/library_service.dart <<'EOF_FILE_7'
-          import 'dart:typed_data';
-
-          import 'package:flutter/services.dart';
-          import 'package:permission_handler/permission_handler.dart';
-
-          import '../models/track.dart';
-
-          /// Pide permisos y lee las canciones del dispositivo.
-          /// La lectura la hace codigo Kotlin propio (android MainActivity.kt)
-          /// mediante un MethodChannel, sin depender de plugins externos.
-          class LibraryService {
-            static const MethodChannel _channel = MethodChannel('mi_reproductor/media');
-
-            Future<bool> requestPermission() async {
-              // Permiso para mostrar la notificacion del reproductor (Android 13+).
-              // No bloquea nada si el usuario lo rechaza.
-              await Permission.notification.request();
-
-              // Android 13+ usa "audio"; versiones anteriores usan "storage".
-              final audio = await Permission.audio.request();
-              if (audio.isGranted) return true;
-              final storage = await Permission.storage.request();
-              return storage.isGranted;
-            }
-
-            Future<List<Track>> fetchTracks() async {
-              final raw = await _channel.invokeListMethod<Map>('querySongs') ?? <Map>[];
-              return raw
-                  .map((m) => Track.fromMap(Map<String, dynamic>.from(m)))
-                  .where((t) => t.uri.isNotEmpty)
-                  .toList();
-            }
-
-            static Future<Uint8List?> fetchArtwork(int trackId) {
-              return _channel.invokeMethod<Uint8List>('queryArtwork', {'id': trackId});
-            }
-          }
-          EOF_FILE_7
-          cat > lib/theme/app_theme.dart <<'EOF_FILE_8'
-          import 'package:flutter/material.dart';
-
-          /// TODO(DISEÑO): Aquí defines colores, tipografías y formas globales.
-          /// Todo lo demás de la app lee de este tema (Theme.of(context)),
-          /// así que cambiar esto cambia toda la app.
-          class AppTheme {
-            // --- Colores base (cámbialos a tu gusto) ---
-            static const Color background = Color(0xFF121212);
-            static const Color surface = Color(0xFF1E1E1E);
-            static const Color primary = Color(0xFF8E7CFF);
-            static const Color onPrimary = Colors.white;
-            static const Color textPrimary = Colors.white;
-            static const Color textSecondary = Color(0xFFB3B3B3);
-
-            // --- Formas ---
-            static const double radiusSmall = 8;
-            static const double radiusMedium = 16;
-            static const double radiusLarge = 28;
-
-            static ThemeData get dark => ThemeData(
-                  useMaterial3: true,
-                  brightness: Brightness.dark,
-                  scaffoldBackgroundColor: background,
-                  colorScheme: const ColorScheme.dark(
-                    primary: primary,
-                    onPrimary: onPrimary,
-                    surface: surface,
-                  ),
-                  // fontFamily: 'TuFuente',
-                  textTheme: const TextTheme(
-                    titleMedium: TextStyle(color: textPrimary, fontWeight: FontWeight.w600),
-                    bodyMedium: TextStyle(color: textSecondary),
-                  ),
-                  sliderTheme: const SliderThemeData(
-                    trackHeight: 4,
-                    // thumbShape, trackShape, etc.
-                  ),
-                );
-          }
-          EOF_FILE_8
-          cat > lib/widgets/artwork.dart <<'EOF_FILE_9'
-          import 'dart:typed_data';
-
-          import 'package:flutter/material.dart';
-
-          import '../services/library_service.dart';
-
-          /// Caratula del album. Controla tamano y borde desde aqui.
+ 
+          // ---------------------------------------------------------------------
+          // CARÁTULA (la real del archivo; si no tiene, un degradado)
+          // ---------------------------------------------------------------------
           class Artwork extends StatelessWidget {
             final int trackId;
             final double size;
             final double borderRadius;
-
+ 
             const Artwork({
               super.key,
               required this.trackId,
               this.size = 56,
               this.borderRadius = 8,
             });
-
-            // Guarda las caratulas ya pedidas para no leerlas otra vez al hacer scroll.
-            static final Map<int, Future<Uint8List?>> _cache = {};
-
-            Future<Uint8List?> _load() {
-              if (_cache.length > 300) _cache.clear();
-              return _cache.putIfAbsent(trackId, () => LibraryService.fetchArtwork(trackId));
-            }
-
+ 
             @override
             Widget build(BuildContext context) {
-              final pixelRatio = MediaQuery.of(context).devicePixelRatio;
-              final placeholder = Container(
+              final double hue = ((trackId * 47) % 360).toDouble();
+              final Widget placeholder = Container(
                 width: size,
                 height: size,
-                color: Theme.of(context).colorScheme.surface,
-                child: const Icon(Icons.music_note),
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      HSVColor.fromAHSV(1, hue, .6, .85).toColor(),
+                      HSVColor.fromAHSV(1, (hue + 40) % 360, .7, .5).toColor(),
+                    ],
+                  ),
+                ),
+                child: Icon(Icons.music_note, size: size * .4, color: Colors.white70),
               );
-
+              final double pixelRatio = MediaQuery.of(context).devicePixelRatio;
+ 
               return ClipRRect(
                 borderRadius: BorderRadius.circular(borderRadius),
                 child: SizedBox(
                   width: size,
                   height: size,
                   child: FutureBuilder<Uint8List?>(
-                    future: _load(),
+                    future: ArtworkCache.get(trackId),
                     builder: (context, snapshot) {
                       final bytes = snapshot.data;
-                      if (bytes == null || bytes.isEmpty) return placeholder;
+                      if (bytes == null) return placeholder;
                       return Image.memory(
                         bytes,
-                        width: size,
-                        height: size,
                         fit: BoxFit.cover,
-                        cacheWidth: (size * pixelRatio).round(),
                         gaplessPlayback: true,
-                        errorBuilder: (_, __, ___) => placeholder,
+                        cacheWidth: (size * pixelRatio).round(),
+                        errorBuilder: (context, error, stack) => placeholder,
                       );
                     },
                   ),
@@ -703,217 +482,1152 @@ jobs:
               );
             }
           }
-          EOF_FILE_9
-          cat > lib/widgets/mini_player.dart <<'EOF_FILE_10'
-          import 'package:flutter/material.dart';
-          import 'package:just_audio/just_audio.dart';
-          import 'package:provider/provider.dart';
-
-          import '../providers/player_provider.dart';
-          import '../screens/now_playing_screen.dart';
-          import 'artwork.dart';
-
-          /// Barra inferior con la canción actual. Toca para abrir el reproductor completo.
-          /// TODO(DISEÑO): altura, colores, bordes, barra de progreso, etc.
-          class MiniPlayer extends StatelessWidget {
-            const MiniPlayer({super.key});
-
+ 
+          // ---------------------------------------------------------------------
+          // ICONOS VECTORIALES INSPIRADOS EN LOS SVG QUE COMPARTISTE
+          // Trazo fino de 1.5 px, tamaño visual de 24 x 24.
+          // ---------------------------------------------------------------------
+          enum NavIconType { home, search, library, profile }
+ 
+          class NavVectorIcon extends StatelessWidget {
+            final NavIconType type;
+            final Color color;
+            const NavVectorIcon({super.key, required this.type, required this.color});
+ 
             @override
             Widget build(BuildContext context) {
-              final p = context.watch<PlayerProvider>();
-              final track = p.currentTrack;
-              if (track == null) return const SizedBox.shrink();
-
-              return GestureDetector(
-                onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute(builder: (_) => const NowPlayingScreen()),
-                ),
-                child: SafeArea(
-                  top: false,
-                  child: Container(
-                  height: 68,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  color: Theme.of(context).colorScheme.surface,
-                  child: Row(
-                    children: [
-                      Artwork(trackId: track.id, size: 48),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(track.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: Theme.of(context).textTheme.titleMedium),
-                            Text(track.artist,
-                                maxLines: 1, overflow: TextOverflow.ellipsis),
-                          ],
-                        ),
-                      ),
-                      StreamBuilder<PlayerState>(
-                        stream: p.player.playerStateStream,
-                        builder: (_, snap) {
-                          final playing = snap.data?.playing ?? false;
-                          return IconButton(
-                            icon: Icon(playing ? Icons.pause : Icons.play_arrow),
-                            onPressed: p.togglePlay,
-                          );
-                        },
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.skip_next),
-                        onPressed: p.next,
-                      ),
-                    ],
-                  ),
-                ),
+              return SizedBox(
+                width: 24,
+                height: 24,
+                child: CustomPaint(
+                  painter: _NavIconPainter(type: type, color: color),
                 ),
               );
             }
           }
-          EOF_FILE_10
-          cat > lib/widgets/song_tile.dart <<'EOF_FILE_11'
-          import 'package:flutter/material.dart';
-
-          import '../models/track.dart';
-          import 'artwork.dart';
-
-          /// Fila de una canción en la lista.
-          /// TODO(DISEÑO): padding, bordes, orden de los elementos, etc.
+ 
+          class _NavIconPainter extends CustomPainter {
+            final NavIconType type;
+            final Color color;
+            _NavIconPainter({required this.type, required this.color});
+ 
+            @override
+            void paint(Canvas canvas, Size size) {
+              final paint = Paint()
+                ..color = color
+                ..style = PaintingStyle.stroke
+                ..strokeWidth = 1.5
+                ..strokeCap = StrokeCap.round
+                ..strokeJoin = StrokeJoin.round;
+ 
+              final path = Path();
+ 
+              switch (type) {
+                case NavIconType.home:
+                  path
+                    ..moveTo(2, 8)
+                    ..lineTo(11.73, 3.13)
+                    ..quadraticBezierTo(12, 3, 12.27, 3.13)
+                    ..lineTo(22, 8)
+                    ..moveTo(20, 11)
+                    ..lineTo(20, 19)
+                    ..quadraticBezierTo(20, 21, 18, 21)
+                    ..lineTo(6, 21)
+                    ..quadraticBezierTo(4, 21, 4, 19)
+                    ..lineTo(4, 11);
+                  canvas.drawPath(path, paint);
+                  break;
+ 
+                case NavIconType.search:
+                  path
+                    ..moveTo(17, 17)
+                    ..lineTo(21, 21);
+                  canvas.drawPath(path, paint);
+                  canvas.drawCircle(const Offset(10.5, 10.5), 7.5, paint);
+                  break;
+ 
+                case NavIconType.library:
+                  // Libro abierto con líneas interiores.
+                  path
+                    ..moveTo(3.5, 5.5)
+                    ..quadraticBezierTo(7.8, 4, 12, 7)
+                    ..quadraticBezierTo(16.2, 4, 20.5, 5.5)
+                    ..lineTo(20.5, 19)
+                    ..quadraticBezierTo(16, 17.8, 12, 21)
+                    ..quadraticBezierTo(8, 17.8, 3.5, 19)
+                    ..close()
+                    ..moveTo(12, 7)
+                    ..lineTo(12, 21)
+                    ..moveTo(6.5, 9)
+                    ..quadraticBezierTo(8.5, 8.8, 10, 10)
+                    ..moveTo(6.5, 12)
+                    ..quadraticBezierTo(8.5, 11.8, 10, 13)
+                    ..moveTo(17.5, 9)
+                    ..quadraticBezierTo(15.5, 8.8, 14, 10)
+                    ..moveTo(17.5, 12)
+                    ..quadraticBezierTo(15.5, 11.8, 14, 13);
+                  canvas.drawPath(path, paint);
+                  break;
+ 
+                case NavIconType.profile:
+                  path
+                    ..moveTo(5, 20)
+                    ..lineTo(5, 19)
+                    ..cubicTo(5, 15.13, 8.13, 12, 12, 12)
+                    ..cubicTo(15.87, 12, 19, 15.13, 19, 19)
+                    ..lineTo(19, 20);
+                  canvas.drawPath(path, paint);
+                  canvas.drawCircle(const Offset(12, 8), 4, paint);
+                  break;
+              }
+            }
+ 
+            @override
+            bool shouldRepaint(covariant _NavIconPainter oldDelegate) =>
+                oldDelegate.type != type || oldDelegate.color != color;
+          }
+ 
+          // ---------------------------------------------------------------------
+          // FILA DE CANCIÓN
+          // ---------------------------------------------------------------------
           class SongTile extends StatelessWidget {
             final Track track;
             final bool isPlaying;
             final VoidCallback onTap;
-
+ 
             const SongTile({
               super.key,
               required this.track,
               required this.onTap,
               this.isPlaying = false,
             });
-
+ 
             @override
             Widget build(BuildContext context) {
-              final theme = Theme.of(context);
               return ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 3),
                 onTap: onTap,
-                leading: Artwork(trackId: track.id),
+                leading: Artwork(trackId: track.id, size: 48, borderRadius: 3),
                 title: Text(
                   track.title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    color: isPlaying ? theme.colorScheme.primary : null,
+                  style: TextStyle(
+                    color: isPlaying ? AppTheme.selectedTrackTitle : Colors.white,
+                    fontWeight: isPlaying ? FontWeight.w600 : FontWeight.w500,
+                    fontSize: 14,
                   ),
                 ),
                 subtitle: Text(
                   track.artist,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
                 ),
-                trailing: Text(_format(track.duration)),
+                trailing: Text(
+                  fmt(track.duration),
+                  style: const TextStyle(fontSize: 11, color: Colors.white54),
+                ),
               );
             }
-
-            String _format(Duration d) {
-              final m = d.inMinutes;
-              final s = (d.inSeconds % 60).toString().padLeft(2, '0');
-              return '$m:$s';
+          }
+ 
+          // ---------------------------------------------------------------------
+          // MINI REPRODUCTOR: PASTILLA 60 PX, FONDO #141414
+          // ---------------------------------------------------------------------
+          class MiniPlayer extends StatelessWidget {
+            const MiniPlayer({super.key});
+ 
+            @override
+            Widget build(BuildContext context) {
+              return ListenableBuilder(
+                listenable: player,
+                builder: (context, _) {
+                  final track = player.currentTrack;
+                  if (track == null) return const SizedBox.shrink();
+ 
+                  return GestureDetector(
+                    onTap: () => Navigator.of(
+                      context,
+                    ).push(MaterialPageRoute(builder: (_) => const NowPlayingScreen())),
+                    child: Container(
+                      height: 60,
+                      padding: const EdgeInsets.fromLTRB(8, 0, 9, 0),
+                      decoration: BoxDecoration(
+                        color: AppTheme.surface,
+                        borderRadius: BorderRadius.circular(AppTheme.radiusMiniPlayer),
+                      ),
+                      child: Row(
+                        children: [
+                          Artwork(trackId: track.id, size: 46, borderRadius: 23),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  track.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    color: AppTheme.textPrimary,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  track.artist,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    color: AppTheme.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 32,
+                              height: 40,
+                            ),
+                            iconSize: 24,
+                            color: Colors.white,
+                            icon: Icon(
+                              player.playing
+                                  ? Icons.pause_rounded
+                                  : Icons.play_arrow_rounded,
+                            ),
+                            onPressed: player.togglePlay,
+                          ),
+                          IconButton(
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 32,
+                              height: 40,
+                            ),
+                            iconSize: 24,
+                            color: Colors.white,
+                            icon: const Icon(Icons.skip_next_rounded),
+                            onPressed: player.next,
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              );
             }
           }
-          EOF_FILE_11
-          cat > ci/patch.py <<'EOF_PATCH'
-          import re, glob
-          root = 'app'
-
-          # --- AndroidManifest ---
-          mf = root + '/android/app/src/main/AndroidManifest.xml'
-          s = open(mf, encoding='utf-8').read()
-          if 'xmlns:tools' not in s:
-              s = s.replace('<manifest ', '<manifest xmlns:tools="http://schemas.android.com/tools" ', 1)
-          perms = """    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>
-              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
-              <uses-permission android:name="android.permission.WAKE_LOCK"/>
-              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
-          """
-          services = """        <service android:name="com.ryanheise.audioservice.AudioService"
-                      android:foregroundServiceType="mediaPlayback"
-                      android:exported="true" tools:ignore="Instantiatable">
+ 
+          // ---------------------------------------------------------------------
+          // BARRA INFERIOR: CUATRO ICONOS DEL DISEÑO NUEVO
+          // Inicio · Buscar · Biblioteca · Perfil
+          // ---------------------------------------------------------------------
+          class FloatingBars extends StatelessWidget {
+            final int currentTab;
+            final ValueChanged<int> onTabSelected;
+ 
+            const FloatingBars({
+              super.key,
+              required this.currentTab,
+              required this.onTabSelected,
+            });
+ 
+            @override
+            Widget build(BuildContext context) {
+              return ListenableBuilder(
+                listenable: player,
+                builder: (context, _) {
+                  final hasTrack = player.currentTrack != null;
+                  return Material(
+                    color: Colors.transparent,
+                    child: SafeArea(
+                      top: false,
+                      minimum: const EdgeInsets.only(bottom: 19),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (hasTrack) ...const [MiniPlayer(), SizedBox(height: 7)],
+                            NavPill(currentTab: currentTab, onTabSelected: onTabSelected),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              );
+            }
+          }
+ 
+          class NavPill extends StatelessWidget {
+            final int currentTab;
+            final ValueChanged<int> onTabSelected;
+ 
+            const NavPill({
+              super.key,
+              required this.currentTab,
+              required this.onTabSelected,
+            });
+ 
+            static const List<NavIconType> _icons = [
+              NavIconType.home,
+              NavIconType.search,
+              NavIconType.library,
+              NavIconType.profile,
+            ];
+ 
+            @override
+            Widget build(BuildContext context) {
+              return Container(
+                height: 48,
+                padding: const EdgeInsets.symmetric(horizontal: 18),
+                decoration: BoxDecoration(
+                  color: AppTheme.surface,
+                  borderRadius: BorderRadius.circular(AppTheme.radiusNavBar),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceAround,
+                  children: [
+                    for (var i = 0; i < _icons.length; i++)
+                      IconButton(
+                        tooltip: const ['Inicio', 'Buscar', 'Biblioteca', 'Perfil'][i],
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints.tightFor(width: 44, height: 44),
+                        icon: NavVectorIcon(
+                          type: _icons[i],
+                          color: i == currentTab ? Colors.white : Colors.white54,
+                        ),
+                        onPressed: () => onTabSelected(i),
+                      ),
+                  ],
+                ),
+              );
+            }
+          }
+ 
+          // ---------------------------------------------------------------------
+          // ENCABEZADO DE SECCIÓN CON EFECTO NEÓN Y LÍNEA SEPARADORA #D5D5D5
+          // ---------------------------------------------------------------------
+          class SectionHeader extends StatelessWidget {
+            final String title;
+ 
+            const SectionHeader({super.key, required this.title});
+ 
+            @override
+            Widget build(BuildContext context) {
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                    child: Text(
+                      title,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 22,
+                        fontWeight: FontWeight.w600,
+                        shadows: [
+                          Shadow(
+                            offset: Offset.zero,
+                            blurRadius: 12,
+                            color: Colors.white,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const Divider(height: 1, thickness: 1, color: AppTheme.textSecondary),
+                ],
+              );
+            }
+          }
+ 
+          // ---------------------------------------------------------------------
+          // MENSAJE CON BOTÓN (permiso denegado, error, sin canciones)
+          // ---------------------------------------------------------------------
+          class _MessageView extends StatelessWidget {
+            final String text;
+            final String buttonText;
+            final VoidCallback onPressed;
+ 
+            const _MessageView({
+              required this.text,
+              required this.buttonText,
+              required this.onPressed,
+            });
+ 
+            @override
+            Widget build(BuildContext context) {
+              return Center(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 32),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        text,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Colors.white70, fontSize: 14),
+                      ),
+                      const SizedBox(height: 16),
+                      TextButton(
+                        onPressed: onPressed,
+                        style: TextButton.styleFrom(
+                          backgroundColor: AppTheme.surface,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 24,
+                            vertical: 12,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(AppTheme.radiusNavBar),
+                          ),
+                        ),
+                        child: Text(buttonText),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+          }
+ 
+          // ---------------------------------------------------------------------
+          // LISTA DE CANCIONES DEL TELÉFONO (Inicio y Biblioteca)
+          // ---------------------------------------------------------------------
+          class TrackList extends StatelessWidget {
+            const TrackList({super.key});
+ 
+            @override
+            Widget build(BuildContext context) {
+              return ListenableBuilder(
+                listenable: Listenable.merge([musicLibrary, player]),
+                builder: (context, _) {
+                  if (musicLibrary.loading) {
+                    return const Center(
+                      child: CircularProgressIndicator(color: Colors.white),
+                    );
+                  }
+                  if (musicLibrary.permissionDenied) {
+                    return _MessageView(
+                      text:
+                          'Necesito permiso para leer tu música.\n'
+                          'Si no aparece la ventana, actívalo en Ajustes > Apps > '
+                          'Mi Reproductor > Permisos.',
+                      buttonText: 'Dar permiso',
+                      onPressed: musicLibrary.load,
+                    );
+                  }
+                  if (musicLibrary.error != null) {
+                    return _MessageView(
+                      text: 'No se pudo leer tu música.\n${musicLibrary.error}',
+                      buttonText: 'Reintentar',
+                      onPressed: musicLibrary.load,
+                    );
+                  }
+                  final tracks = musicLibrary.tracks;
+                  if (tracks.isEmpty) {
+                    return _MessageView(
+                      text: 'No se encontraron canciones en este teléfono.',
+                      buttonText: 'Volver a buscar',
+                      onPressed: musicLibrary.load,
+                    );
+                  }
+                  return ListView.builder(
+                    padding: const EdgeInsets.only(top: 4, bottom: 150),
+                    itemCount: tracks.length,
+                    itemBuilder: (_, i) {
+                      final track = tracks[i];
+                      return SongTile(
+                        track: track,
+                        isPlaying: player.currentTrack?.id == track.id,
+                        onTap: () => player.playAt(i),
+                      );
+                    },
+                  );
+                },
+              );
+            }
+          }
+ 
+          // ---------------------------------------------------------------------
+          // PANTALLA PRINCIPAL Y PESTAÑAS
+          // ---------------------------------------------------------------------
+          class LibraryScreen extends StatefulWidget {
+            const LibraryScreen({super.key});
+ 
+            @override
+            State<LibraryScreen> createState() => _LibraryScreenState();
+          }
+ 
+          class _LibraryScreenState extends State<LibraryScreen> {
+            int _tab = 0;
+ 
+            static const List<String> _titles = [
+              'Inicio',
+              'Buscar',
+              'Biblioteca',
+              'Perfil',
+            ];
+ 
+            @override
+            void initState() {
+              super.initState();
+              player.addListener(_onPlayerChanged);
+              musicLibrary.load();
+            }
+ 
+            @override
+            void dispose() {
+              player.removeListener(_onPlayerChanged);
+              super.dispose();
+            }
+ 
+            // Muestra un aviso si una cancion no se pudo reproducir
+            void _onPlayerChanged() {
+              final message = player.lastError;
+              if (message != null && mounted) {
+                player.lastError = null;
+                ScaffoldMessenger.of(
+                  context,
+                ).showSnackBar(SnackBar(content: Text(message)));
+              }
+            }
+ 
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                extendBody: true,
+                body: SafeArea(
+                  bottom: false,
+                  child: Column(
+                    children: [
+                      SectionHeader(title: _titles[_tab]),
+                      Expanded(
+                        child: _tab == 1
+                            ? const SearchTab()
+                            : _tab == 0 || _tab == 2
+                            ? const TrackList()
+                            : Center(
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: const [
+                                    NavVectorIcon(
+                                      type: NavIconType.profile,
+                                      color: Colors.white38,
+                                    ),
+                                    SizedBox(height: 14),
+                                    Text(
+                                      'Tu perfil',
+                                      style: TextStyle(
+                                        color: Colors.white70,
+                                        fontSize: 16,
+                                      ),
+                                    ),
+                                    SizedBox(height: 6),
+                                    Text(
+                                      'Próximamente',
+                                      style: TextStyle(
+                                        color: Colors.white38,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                      ),
+                    ],
+                  ),
+                ),
+                bottomNavigationBar: FloatingBars(
+                  currentTab: _tab,
+                  onTabSelected: (i) => setState(() => _tab = i),
+                ),
+              );
+            }
+          }
+ 
+          // ---------------------------------------------------------------------
+          // PANTALLA DE REPRODUCCIÓN
+          // ---------------------------------------------------------------------
+          class NowPlayingScreen extends StatelessWidget {
+            const NowPlayingScreen({super.key});
+ 
+            @override
+            Widget build(BuildContext context) {
+              return ListenableBuilder(
+                listenable: player,
+                builder: (context, _) {
+                  final track = player.currentTrack;
+                  if (track == null) return const Scaffold();
+ 
+                  return Scaffold(
+                    appBar: AppBar(
+                      leading: IconButton(
+                        icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 30),
+                        onPressed: () => Navigator.pop(context),
+                      ),
+                      title: const Text('Reproduciendo'),
+                    ),
+                    body: Padding(
+                      padding: const EdgeInsets.fromLTRB(24, 12, 24, 24),
+                      child: Column(
+                        children: [
+                          const Spacer(),
+                          LayoutBuilder(
+                            builder: (context, constraints) {
+                              final side = (constraints.maxWidth).clamp(180.0, 340.0);
+                              return Artwork(
+                                trackId: track.id,
+                                size: side,
+                                borderRadius: 16,
+                              );
+                            },
+                          ),
+                          const Spacer(),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              track.title,
+                              textAlign: TextAlign.left,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.titleLarge,
+                            ),
+                          ),
+                          const SizedBox(height: 5),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              track.artist,
+                              style: const TextStyle(color: AppTheme.textSecondary),
+                            ),
+                          ),
+                          const SizedBox(height: 24),
+                          const _ProgressBar(),
+                          const SizedBox(height: 16),
+                          const _Controls(),
+                          const Spacer(),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              );
+            }
+          }
+ 
+          class _ProgressBar extends StatelessWidget {
+            const _ProgressBar();
+ 
+            @override
+            Widget build(BuildContext context) {
+              return ListenableBuilder(
+                listenable: Listenable.merge([player, player.positionNotifier]),
+                builder: (context, _) {
+                  final track = player.currentTrack;
+                  if (track == null) return const SizedBox.shrink();
+                  final total = track.duration;
+                  final pos = player.position;
+                  final double max = total.inMilliseconds.toDouble();
+                  final double safeMax = max > 0 ? max : 1;
+                  final double value = pos.inMilliseconds
+                      .toDouble()
+                      .clamp(0, safeMax)
+                      .toDouble();
+ 
+                  return Column(
+                    children: [
+                      Slider(
+                        min: 0,
+                        max: safeMax,
+                        value: value,
+                        onChanged: (v) => player.seek(Duration(milliseconds: v.toInt())),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 3),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              fmt(pos),
+                              style: const TextStyle(fontSize: 11, color: Colors.white60),
+                            ),
+                            Text(
+                              fmt(total),
+                              style: const TextStyle(fontSize: 11, color: Colors.white60),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              );
+            }
+          }
+ 
+          class _Controls extends StatelessWidget {
+            const _Controls();
+ 
+            @override
+            Widget build(BuildContext context) {
+              return ListenableBuilder(
+                listenable: player,
+                builder: (context, _) {
+                  return Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      IconButton(
+                        icon: Icon(
+                          Icons.shuffle_rounded,
+                          color: player.shuffleEnabled ? Colors.white : Colors.white54,
+                        ),
+                        onPressed: player.toggleShuffle,
+                      ),
+                      IconButton(
+                        iconSize: 34,
+                        color: Colors.white,
+                        icon: const Icon(Icons.skip_previous_rounded),
+                        onPressed: player.previous,
+                      ),
+                      IconButton(
+                        iconSize: 62,
+                        color: Colors.white,
+                        icon: Icon(
+                          player.playing
+                              ? Icons.pause_circle_filled_rounded
+                              : Icons.play_circle_filled_rounded,
+                        ),
+                        onPressed: player.togglePlay,
+                      ),
+                      IconButton(
+                        iconSize: 34,
+                        color: Colors.white,
+                        icon: const Icon(Icons.skip_next_rounded),
+                        onPressed: player.next,
+                      ),
+                      IconButton(
+                        icon: Icon(
+                          player.loopMode == 2
+                              ? Icons.repeat_one_rounded
+                              : Icons.repeat_rounded,
+                          color: player.loopMode == 0 ? Colors.white54 : Colors.white,
+                        ),
+                        onPressed: player.cycleLoopMode,
+                      ),
+                    ],
+                  );
+                },
+              );
+            }
+          }
+ 
+          // ---------------------------------------------------------------------
+          // BUSCADOR
+          // ---------------------------------------------------------------------
+          class SearchTab extends StatefulWidget {
+            const SearchTab({super.key});
+ 
+            @override
+            State<SearchTab> createState() => _SearchTabState();
+          }
+ 
+          class _SearchTabState extends State<SearchTab> {
+            final TextEditingController _controller = TextEditingController();
+            String _query = '';
+ 
+            @override
+            void dispose() {
+              _controller.dispose();
+              super.dispose();
+            }
+ 
+            List<Track> _results() {
+              final q = normalize(_query.trim());
+              if (q.isEmpty) return const [];
+              return musicLibrary.tracks
+                  .where(
+                    (t) => normalize('${t.title} ${t.artist} ${t.album}').contains(q),
+                  )
+                  .toList();
+            }
+ 
+            @override
+            Widget build(BuildContext context) {
+              return ListenableBuilder(
+                listenable: Listenable.merge([musicLibrary, player]),
+                builder: (context, _) {
+                  final results = _results();
+                  final hasQuery = _query.trim().isNotEmpty;
+ 
+                  return Column(
+                    children: [
+                      // ---------- CAMPO DE BÚSQUEDA ----------
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                        child: TextField(
+                          controller: _controller,
+                          onChanged: (v) => setState(() => _query = v),
+                          style: const TextStyle(color: Colors.white, fontSize: 14),
+                          cursorColor: Colors.white,
+                          decoration: InputDecoration(
+                            hintText: 'Canciones, artistas o álbumes',
+                            hintStyle: const TextStyle(
+                              color: Colors.white38,
+                              fontSize: 14,
+                            ),
+                            filled: true,
+                            fillColor: AppTheme.surface,
+                            prefixIcon: const Center(
+                              widthFactor: 1,
+                              child: NavVectorIcon(
+                                type: NavIconType.search,
+                                color: Colors.white54,
+                              ),
+                            ),
+                            suffixIcon: hasQuery
+                                ? IconButton(
+                                    icon: const Icon(
+                                      Icons.close_rounded,
+                                      size: 20,
+                                      color: Colors.white54,
+                                    ),
+                                    onPressed: () {
+                                      _controller.clear();
+                                      setState(() => _query = '');
+                                    },
+                                  )
+                                : null,
+                            contentPadding: const EdgeInsets.symmetric(vertical: 0),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(AppTheme.radiusNavBar),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                      ),
+ 
+                      // ---------- RESULTADOS ----------
+                      Expanded(
+                        child: !hasQuery
+                            ? const Center(
+                                child: Text(
+                                  'Escribe para buscar',
+                                  style: TextStyle(color: Colors.white38, fontSize: 14),
+                                ),
+                              )
+                            : results.isEmpty
+                            ? Center(
+                                child: Text(
+                                  'Sin resultados para "${_query.trim()}"',
+                                  style: const TextStyle(
+                                    color: Colors.white54,
+                                    fontSize: 14,
+                                  ),
+                                ),
+                              )
+                            : ListView.builder(
+                                padding: const EdgeInsets.only(top: 4, bottom: 150),
+                                itemCount: results.length,
+                                itemBuilder: (_, i) {
+                                  final track = results[i];
+                                  return SongTile(
+                                    track: track,
+                                    isPlaying: player.currentTrack?.id == track.id,
+                                    onTap: () => player.playAt(
+                                      musicLibrary.tracks.indexOf(track),
+                                    ),
+                                  );
+                                },
+                              ),
+                      ),
+                    ],
+                  );
+                },
+              );
+            }
+          }
+          EOF_MAIN_DART
+          cat > android/app/src/main/AndroidManifest.xml <<'EOF_MANIFEST_XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+ 
+              <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+              <uses-permission
+                  android:name="android.permission.READ_EXTERNAL_STORAGE"
+                  android:maxSdkVersion="32" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+ 
+              <application
+                  android:label="Mi Reproductor"
+                  android:name="${applicationName}"
+                  android:icon="@mipmap/ic_launcher">
+ 
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop"
+                      android:taskAffinity=""
+                      android:theme="@style/LaunchTheme"
+                      android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+                      android:hardwareAccelerated="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <meta-data
+                          android:name="io.flutter.embedding.android.NormalTheme"
+                          android:resource="@style/NormalTheme" />
                       <intent-filter>
-                          <action android:name="android.media.browse.MediaBrowserService"/>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+ 
+                  <service
+                      android:name="com.ryanheise.audioservice.AudioService"
+                      android:foregroundServiceType="mediaPlayback"
+                      android:exported="true"
+                      tools:ignore="Instantiatable">
+                      <intent-filter>
+                          <action android:name="android.media.browse.MediaBrowserService" />
                       </intent-filter>
                   </service>
-                  <receiver android:name="com.ryanheise.audioservice.MediaButtonReceiver"
-                      android:exported="true" tools:ignore="Instantiatable">
+ 
+                  <receiver
+                      android:name="com.ryanheise.audioservice.MediaButtonReceiver"
+                      android:exported="true"
+                      tools:ignore="Instantiatable">
                       <intent-filter>
-                          <action android:name="android.intent.action.MEDIA_BUTTON"/>
+                          <action android:name="android.intent.action.MEDIA_BUTTON" />
                       </intent-filter>
                   </receiver>
-          """
-          s = s.replace('<application', perms + '    <application', 1)
-          s = s.replace('</application>', services + '    </application>', 1)
-          open(mf, 'w', encoding='utf-8').write(s)
-
-          # --- MainActivity ---
-          import shutil
-          for f in glob.glob(root + '/android/app/src/main/kotlin/**/MainActivity.kt', recursive=True):
-              shutil.copyfile('src/android_setup/MainActivity.kt', f)
-              print('MainActivity reemplazado:', f)
-
-          # --- minSdk 23 ---
-          for f, new in ((root + '/android/app/build.gradle.kts', 'minSdk = 23'),
-                         (root + '/android/app/build.gradle', 'minSdkVersion 23')):
-              try:
-                  t = open(f, encoding='utf-8').read()
-              except FileNotFoundError:
+ 
+                  <meta-data
+                      android:name="flutterEmbedding"
+                      android:value="2" />
+              </application>
+          </manifest>
+          EOF_MANIFEST_XML
+          cat > patch_gradle.py <<'EOF_PATCH_PY'
+          import pathlib
+          import re
+ 
+          found = False
+          for name in ("android/app/build.gradle.kts", "android/app/build.gradle"):
+              p = pathlib.Path(name)
+              if not p.exists():
                   continue
-              t = re.sub(r'minSdk(?:Version)?\s*=?\s*flutter\.minSdkVersion', new, t)
-              t = re.sub(r'compileSdk(?:Version)?(\s*=\s*|\s+)flutter\.compileSdkVersion', lambda m: ('compileSdk = 37' if '=' in m.group(1) else 'compileSdk 37'), t)
-              open(f, 'w', encoding='utf-8').write(t)
-
-          # --- Arreglo: plugins viejos sin "namespace" (error de Gradle) ---
-          import os
-          cache = os.path.expanduser('~/.pub-cache/hosted/pub.dev')
-          for g in glob.glob(cache + '/*/android/build.gradle'):
-              txt = open(g, encoding='utf-8').read()
-              if re.search(r'^\s*namespace\b', txt, re.M):
-                  continue
-              man = os.path.join(os.path.dirname(g), 'src/main/AndroidManifest.xml')
-              if not os.path.exists(man):
-                  continue
-              m = re.search(r'package="([^"]+)"', open(man, encoding='utf-8').read())
-              if not m:
-                  continue
-              txt = re.sub(r'(android\s*\{)', lambda x: x.group(1) + '\n    namespace "' + m.group(1) + '"', txt, count=1)
-              open(g, 'w', encoding='utf-8').write(txt)
-              print('namespace agregado a', g)
-
-          # --- Arreglo: Java y Kotlin deben usar la misma version (17) ---
-          for g in glob.glob(cache + '/*/android/build.gradle'):
-              txt = open(g, encoding='utf-8').read()
-              new = re.sub(r'JavaVersion\.VERSION_(?:1_8|1_7|11)', 'JavaVersion.VERSION_17', txt)
-              new = re.sub(r'jvmTarget\s*=\s*[\'"](?:1\.8|1_8|8|11)[\'"]', "jvmTarget = '17'", new)
-              if new != txt:
-                  open(g, 'w', encoding='utf-8').write(new)
-                  print('java 17 aplicado a', g)
-          print('patch ok')
-          EOF_PATCH
-          cd ..
-          flutter create --org com.example --project-name mi_reproductor --platforms android app
-          rm -rf app/lib
-          cp -r src/lib app/lib
-          cd app
-          flutter pub add just_audio just_audio_background permission_handler provider
-          cd ..
-          python3 src/ci/patch.py
-          cd app
+              found = True
+              text = p.read_text()
+              new = re.sub(
+                  r"minSdk(?:Version)?\s*=?\s*(?:flutter\.minSdkVersion|flutter\.minSdk|\d+)",
+                  "minSdk = 23",
+                  text,
+              )
+              p.write_text(new)
+              print("OK: revisado", name, "(minSdk cambiado)" if new != text else "(sin cambios)")
+          if not found:
+              print("AVISO: no encontre build.gradle")
+          EOF_PATCH_PY
+          cat > MainActivity.kt.template <<'EOF_ACTIVITY_KT'
+          package PKG_PLACEHOLDER
+ 
+          import android.Manifest
+          import android.content.ContentUris
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.media.MediaMetadataRetriever
+          import android.os.Build
+          import android.provider.MediaStore
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import com.ryanheise.audioservice.AudioServiceActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import java.io.ByteArrayOutputStream
+          import java.util.concurrent.Executors
+ 
+          class MainActivity : AudioServiceActivity() {
+ 
+              private val channelName = "mi_reproductor/media"
+              private val permissionRequestCode = 4242
+              private val executor = Executors.newFixedThreadPool(3)
+              private var pendingPermissionResult: MethodChannel.Result? = null
+ 
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+                      .setMethodCallHandler { call, result ->
+                          when (call.method) {
+                              "hasPermission" -> result.success(hasAudioPermission())
+                              "requestPermission" -> askPermissions(result)
+                              "querySongs" -> querySongs(result)
+                              "artwork" -> {
+                                  val id = (call.argument<Number>("id") ?: 0).toLong()
+                                  val size = (call.argument<Number>("size") ?: 512).toInt()
+                                  executor.execute {
+                                      val bytes = loadArtwork(id, size)
+                                      runOnUiThread { result.success(bytes) }
+                                  }
+                              }
+                              else -> result.notImplemented()
+                          }
+                      }
+              }
+ 
+              // ---------------------------------------------------------------
+              // PERMISOS
+              // ---------------------------------------------------------------
+              private fun audioPermission(): String {
+                  return if (Build.VERSION.SDK_INT >= 33) {
+                      Manifest.permission.READ_MEDIA_AUDIO
+                  } else {
+                      Manifest.permission.READ_EXTERNAL_STORAGE
+                  }
+              }
+ 
+              private fun hasAudioPermission(): Boolean {
+                  return ContextCompat.checkSelfPermission(this, audioPermission()) ==
+                      PackageManager.PERMISSION_GRANTED
+              }
+ 
+              private fun askPermissions(result: MethodChannel.Result) {
+                  if (hasAudioPermission()) {
+                      result.success(true)
+                      return
+                  }
+                  pendingPermissionResult?.success(false)
+                  pendingPermissionResult = result
+                  val permissions = if (Build.VERSION.SDK_INT >= 33) {
+                      arrayOf(
+                          Manifest.permission.READ_MEDIA_AUDIO,
+                          Manifest.permission.POST_NOTIFICATIONS
+                      )
+                  } else {
+                      arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+                  }
+                  ActivityCompat.requestPermissions(this, permissions, permissionRequestCode)
+              }
+ 
+              override fun onRequestPermissionsResult(
+                  requestCode: Int,
+                  permissions: Array<out String>,
+                  grantResults: IntArray
+              ) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (requestCode == permissionRequestCode) {
+                      pendingPermissionResult?.success(hasAudioPermission())
+                      pendingPermissionResult = null
+                  }
+              }
+ 
+              // ---------------------------------------------------------------
+              // LISTA DE CANCIONES (MediaStore)
+              // ---------------------------------------------------------------
+              private fun querySongs(result: MethodChannel.Result) {
+                  executor.execute {
+                      try {
+                          val songs = ArrayList<HashMap<String, Any?>>()
+                          val projection = arrayOf(
+                              MediaStore.Audio.Media._ID,
+                              MediaStore.Audio.Media.TITLE,
+                              MediaStore.Audio.Media.ARTIST,
+                              MediaStore.Audio.Media.ALBUM,
+                              MediaStore.Audio.Media.DURATION
+                          )
+                          val selection = MediaStore.Audio.Media.IS_MUSIC + " != 0"
+                          val sortOrder = MediaStore.Audio.Media.TITLE + " COLLATE NOCASE ASC"
+                          val cursor = contentResolver.query(
+                              MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                              projection,
+                              selection,
+                              null,
+                              sortOrder
+                          )
+                          cursor?.use { c ->
+                              val idCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                              val titleCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                              val artistCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+                              val albumCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+                              val durationCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+                              while (c.moveToNext()) {
+                                  val song = HashMap<String, Any?>()
+                                  song["id"] = c.getLong(idCol)
+                                  song["title"] = c.getString(titleCol)
+                                  song["artist"] = c.getString(artistCol)
+                                  song["album"] = c.getString(albumCol)
+                                  song["duration"] = c.getLong(durationCol)
+                                  songs.add(song)
+                              }
+                          }
+                          runOnUiThread { result.success(songs) }
+                      } catch (e: Exception) {
+                          runOnUiThread { result.error("QUERY_FAILED", e.message, null) }
+                      }
+                  }
+              }
+ 
+              // ---------------------------------------------------------------
+              // CARATULA (imagen incrustada en el archivo de audio)
+              // ---------------------------------------------------------------
+              private fun loadArtwork(id: Long, maxSize: Int): ByteArray? {
+                  val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
+                  val retriever = MediaMetadataRetriever()
+                  try {
+                      retriever.setDataSource(this, uri)
+                      val data = retriever.embeddedPicture ?: return null
+                      val bounds = BitmapFactory.Options()
+                      bounds.inJustDecodeBounds = true
+                      BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+                      var sample = 1
+                      while (bounds.outWidth / (sample * 2) >= maxSize &&
+                          bounds.outHeight / (sample * 2) >= maxSize
+                      ) {
+                          sample *= 2
+                      }
+                      val options = BitmapFactory.Options()
+                      options.inSampleSize = sample
+                      val bitmap = BitmapFactory.decodeByteArray(data, 0, data.size, options)
+                          ?: return null
+                      val out = ByteArrayOutputStream()
+                      bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                      bitmap.recycle()
+                      return out.toByteArray()
+                  } catch (e: Exception) {
+                      return null
+                  } finally {
+                      try {
+                          retriever.release()
+                      } catch (e: Exception) {
+                      }
+                  }
+              }
+          }
+          EOF_ACTIVITY_KT
+          python3 patch_gradle.py
+          ACTIVITY_DIR=$(dirname "$(find android/app/src/main -name 'MainActivity.*' | head -n 1)")
+          PKG=$(grep -h -m1 '^package ' "$ACTIVITY_DIR"/MainActivity.* | awk '{print $2}')
+          echo "Paquete detectado: $PKG"
+          rm -f "$ACTIVITY_DIR"/MainActivity.*
+          sed "s/PKG_PLACEHOLDER/$PKG/" MainActivity.kt.template > "$ACTIVITY_DIR/MainActivity.kt"
+          rm -f MainActivity.kt.template patch_gradle.py
+          flutter pub get
           flutter build apk --release --no-shrink
-
-      - uses: actions/upload-artifact@v4
+ 
+      - name: Guardar APK
+        uses: actions/upload-artifact@v4
         with:
-          name: mi-reproductor-apk
-          path: app/build/app/outputs/flutter-apk/app-release.apk
+          name: Musix
+          path: mi_reproductor/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
